@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Is your chess engine ready for the testers?
+
+    python engine_ready.py my-engine.exe
+    python engine_ready.py java -jar my-engine.jar
+
+Looks for the things that make the testers of rating lists write back: no version number,
+missing DLLs, games lost on time, an opening book that is on. Takes about two minutes with
+eight processor cores, longer with fewer. Then it writes a request with the details they ask
+for. Needs Python 3.9 or newer and `pip install chess`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import chess
+
+FIX, LOOK, GOOD = "FIX ", "LOOK", "ok  "
+GRACE = 0.02  # seconds: the measuring itself is not exact
+OPENINGS = [
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6",
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3",
+    "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7",
+    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6",
+    "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6",
+    "c2c4 e7e5 b1c3 g8f6 g1f3 b8c6",
+    "e2e4 c7c6 d2d4 d7d5 e4e5 c8f5",
+    "d2d4 g8f6 c2c4 e7e6 g1f3 b7b6",
+]
+# What the lists play, shortened: (name, seconds, moves until the clock is refilled, increment)
+CLOCKS = [("40 moves in 20 s, repeating", 20.0, 40, 0.0), ("10 s + 0.1 s per move", 10.0, 0, 0.1)]
+MOST_MOVES = 90
+# DLLs that every Windows has. Compilers like to need others.
+WINDOWS = set(
+    """kernel32 kernelbase user32 gdi32 advapi32 shell32 ole32 oleaut32 msvcrt ucrtbase ntdll ws2_32
+    bcrypt bcryptprimitives crypt32 userenv winmm version shlwapi psapi dbghelp iphlpapi rpcrt4 secur32
+    synchronization combase imm32 comctl32 comdlg32 winspool.drv powrprof mscoree setupapi cfgmgr32""".split()
+)
+
+
+class Problem(Exception):
+    """The engine did something that ends a game."""
+
+
+class Engine:
+    def __init__(self, command: list[str]) -> None:
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1, errors="replace",
+        )  # fmt: skip
+        self.lines: queue.Queue[tuple[float, str | None]] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self.lines.put((time.perf_counter(), line.strip()))
+        self.lines.put((time.perf_counter(), None))
+
+    def send(self, line: str) -> None:
+        try:
+            self.process.stdin.write(line + "\n")
+            self.process.stdin.flush()
+        except OSError:
+            raise Problem("it stopped running") from None
+
+    def wait(self, word: str, seconds: float) -> tuple[float, list[str]]:
+        """Everything up to the line that starts with `word`, and when that line came."""
+        end, seen = time.perf_counter() + seconds, []
+        while True:
+            try:
+                when, line = self.lines.get(timeout=max(0.0, end - time.perf_counter()))
+            except queue.Empty:
+                raise Problem(f"no '{word}' within {seconds:.0f} seconds") from None
+            if line is None:
+                raise Problem("it stopped running")
+            seen.append(line)
+            if line.split(" ")[0] == word:
+                return when, seen
+
+    def start(self, options: dict[str, str]) -> list[str]:
+        self.send("uci")
+        _, seen = self.wait("uciok", 20)
+        for name, value in options.items():
+            self.send(f"setoption name {name} value {value}")
+        self.send("isready")
+        self.wait("readyok", 30)
+        return seen
+
+    def quit(self, seconds: float = 5) -> bool:
+        """Whether it ends by itself when told to."""
+        try:
+            self.send("quit")
+            self.process.wait(seconds)
+            return True
+        except (Problem, subprocess.TimeoutExpired):
+            return self.process.poll() is not None
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+
+
+# --- What the engine says about itself
+
+
+def version_in(text: str) -> str | None:
+    """The version number in a name, not the 64 of x86-64 or the 2 of AVX2."""
+    text = re.sub(r"(?i)(x86|x|amd|arm|aarch|win|linux|bit|avx|sse|bmi|popcnt|v(?=[1-4]\b(?!\.)))[-_]?\d+", " ", text)
+    text = re.sub(r"(?i)\b(32|64)[-_ ]?bits?\b", " ", text)
+    found = re.search(r"\d+(?:\.\d+)*(?:[-_.]?(?:alpha|beta|rc|dev)[-_.]?\d*)?", text, re.IGNORECASE)
+    return found.group() if found else None
+
+
+def read_options(seen: list[str]) -> dict[str, dict[str, str]]:
+    options = {}
+    for line in seen:
+        if match := re.match(r"option name (.+?) type (\w+)(.*)", line):
+            name, kind, rest = match.groups()
+            values = dict(re.findall(r"\b(default|min|max) (\S+)", rest))
+            options[name] = {"type": kind, **values}
+    return options
+
+
+def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
+    name = next((line[8:].strip() for line in seen if line.startswith("id name ")), "")
+    notes = []
+    if not name:
+        return [(FIX, "It does not say its name (`id name ...`).")]
+    version = version_in(name)
+    if version:
+        notes.append((GOOD, f"It says its name and version: {name}"))
+    else:
+        notes.append((FIX, f"No version number in its name: `id name {name}`. Testers cannot tell versions apart."))
+    if file:
+        in_file = version_in(file.stem)
+        if not in_file:
+            notes.append((LOOK, f"No version number in the file name {file.name}. Testers keep many versions."))
+        elif version and re.sub(r"\W", "", in_file) != re.sub(r"\W", "", version):
+            notes.append((FIX, f"The file name says {in_file}, the engine says {version}."))
+        else:
+            notes.append((GOOD, f"The file name has the version: {file.name}"))
+    return notes
+
+
+def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
+    notes = []
+    by_name = {name.lower(): option for name, option in options.items()}
+    size = by_name.get("hash")
+    if not size:
+        notes.append((LOOK, "No `Hash` option. The lists give every engine the same amount, usually 256 MB."))
+    else:
+        low, high = int(size.get("min", 1)), int(size.get("max", 0))
+        if low <= 256 <= high:
+            notes.append((GOOD, f"Hash can be set to 256 MB (default {size.get('default')})."))
+        else:
+            notes.append((FIX, f"Hash cannot be set to 256 MB, only from {low} to {high}."))
+    if int(by_name.get("threads", {}).get("default", 1)) > 1:
+        notes.append((LOOK, "It uses more than one thread by default. Most games are played with one."))
+    on = [n for n, o in options.items() if o["type"] == "check" and o.get("default", "").lower() == "true"]
+    for name in on:
+        if re.search(r"book", name, re.IGNORECASE):
+            notes.append((LOOK, f"`{name}` is on by default. The lists use their own openings: better off."))
+        elif re.search(r"learn", name, re.IGNORECASE):
+            notes.append((LOOK, f"`{name}` is on by default. CCRL does not test engines that learn while playing."))
+        elif re.search(r"limit.?strength", name, re.IGNORECASE):
+            notes.append((FIX, f"`{name}` is on by default, so testers would measure a weaker engine."))
+    if len(options) > 40:
+        notes.append((LOOK, f"{len(options)} options. Testers need Hash and Threads and have to find them."))
+    return notes
+
+
+# --- The Windows program
+
+
+def needed_dlls(data: bytes) -> list[str]:
+    """Names in the import table of a Windows program."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[:2] != b"MZ" or data[pe : pe + 4] != b"PE\0\0":
+        raise ValueError("not a Windows program")
+    sections, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    head = pe + 24
+    wide = struct.unpack_from("<H", data, head)[0] == 0x20B
+    table = struct.unpack_from("<I", data, head + (112 if wide else 96) + 8)[0]
+
+    def place(address: int) -> int:
+        for i in range(sections):
+            size, start, raw, offset = struct.unpack_from("<IIII", data, head + optional + 40 * i + 8)
+            if start <= address < start + max(size, raw):
+                return address - start + offset
+        raise ValueError("damaged import table")
+
+    names = []
+    at = place(table) if table else None
+    while at is not None:
+        name = struct.unpack_from("<I", data, at + 12)[0]
+        if not name:
+            break
+        start = place(name)
+        names.append(data[start : data.index(b"\0", start)].decode("ascii", "replace"))
+        at += 20
+    return names
+
+
+def check_windows(file: Path) -> list[tuple[str, str]]:
+    try:
+        names = needed_dlls(file.read_bytes())
+    except (ValueError, struct.error, OSError) as error:
+        return [(FIX, f"{file.name}: {error}.")]
+    beside = {p.name.lower() for p in file.parent.glob("*") if p.suffix.lower() == ".dll"}
+    other = [n for n in names if not n.lower().startswith(("api-ms-", "ext-ms-"))]
+    other = [n for n in other if n.lower().removesuffix(".dll") not in WINDOWS and n.lower() not in beside]
+    if other:
+        return [(FIX, f"{file.name} needs {', '.join(other)}, which many computers do not have. Link statically.")]
+    return [(GOOD, f"{file.name} needs no extra DLLs.")]
+
+
+# --- Processes and games
+
+
+def running() -> list[tuple[int, int]]:
+    """Every process on this computer, with the one that started it."""
+    if os.name == "nt":
+        ask = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"
+        command = ["powershell", "-NoProfile", "-Command", ask]
+    else:
+        command = ["ps", "-axo", "pid=,ppid="]
+    listed = subprocess.run(command, capture_output=True, text=True, check=False).stdout
+    return [tuple(map(int, line.split())) for line in listed.splitlines() if len(line.split()) == 2]
+
+
+def family(process: int) -> set[int]:
+    """This process and all it started, directly or not."""
+    pairs, found, size = running(), {process}, 0
+    while len(found) > size:
+        size = len(found)
+        found |= {child for child, parent in pairs if parent in found}
+    return found
+
+
+def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, str]]:
+    """Real thinking times once, and whether everything is gone after `quit`."""
+    notes = []
+    engine = Engine(command)
+    try:
+        engine.start(options)
+        engine.send("ucinewgame")
+        engine.send("position startpos moves e2e4")
+        engine.send("isready")
+        engine.wait("readyok", 30)
+        started = time.perf_counter()
+        engine.send("go wtime 100000 btime 100000 winc 1000 binc 1000")
+        when, _ = engine.wait("bestmove", 60)
+        took = when - started
+        if took < 0.3:
+            notes.append((LOOK, f"With 100 s + 1 s on the clock it moved after {took:.2f} s. Does it read the clock?"))
+        else:
+            notes.append((GOOD, f"With 100 s + 1 s on the clock it thinks for {took:.1f} s."))
+        everyone = family(engine.process.pid)
+    except Problem as problem:
+        engine.quit()
+        return [*notes, (FIX, f"It does not play: {problem}.")]
+    if not engine.quit():
+        notes.append((FIX, "It does not stop within 5 seconds after `quit`."))
+    time.sleep(1)
+    left = everyone & {process for process, _ in running()}
+    if left:
+        notes.append((FIX, f"{len(left)} of its processes keep running after `quit`."))
+    else:
+        notes.append((GOOD, "Nothing keeps running after `quit`."))
+    return notes
+
+
+def play(command: list[str], options: dict[str, str], clock: tuple, opening: str) -> dict:
+    """One game of the engine against itself."""
+    name, seconds, moves_each, increment = clock
+    board, played = chess.Board(), opening.split()
+    for move in played:
+        board.push_uci(move)
+    left, turns, unused = {True: seconds, False: seconds}, {True: 0, False: 0}, []
+    used = {True: 0.0, False: 0.0}  # since the clock was last refilled
+    game = {"clock": name, "problem": None, "moves": 0, "unused": unused}
+    sides = {}
+    try:
+        for side in (True, False):
+            sides[side] = Engine(command)
+            sides[side].start(options)
+            sides[side].send("ucinewgame")
+        while not board.is_game_over(claim_draw=True) and turns[board.turn] < MOST_MOVES:
+            side, engine = board.turn, sides[board.turn]
+            engine.send("position startpos moves " + " ".join(played))
+            engine.send("isready")
+            engine.wait("readyok", 30)
+            go = f"go wtime {max(1, int(1000 * left[True]))} btime {max(1, int(1000 * left[False]))}"
+            if moves_each:
+                go += f" movestogo {moves_each - turns[side] % moves_each}"
+            else:
+                go += f" winc {int(1000 * increment)} binc {int(1000 * increment)}"
+            started = time.perf_counter()
+            engine.send(go)
+            when, seen = engine.wait("bestmove", left[side] + 10)
+            took, answer = when - started, (seen[-1].split() + [""])[1]
+            if took > left[side] + GRACE:
+                raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
+            try:
+                board.push_uci(answer)
+            except ValueError:
+                raise Problem(f"illegal move {answer or '(none)'} in {board.fen()}") from None
+            played.append(answer)
+            turns[side] += 1
+            left[side] += increment - took
+            used[side] += took
+            if moves_each and turns[side] % moves_each == 0:
+                unused.append(max(0.0, 1 - used[side] / seconds))
+                left[side], used[side] = left[side] + seconds, 0.0
+        if not moves_each and min(turns.values()) >= 30:
+            unused += [max(0.0, left[side] / (seconds + increment * turns[side])) for side in (True, False)]
+    except Problem as problem:
+        game["problem"] = str(problem)
+    finally:
+        for engine in sides.values():
+            engine.quit()
+    game["moves"] = len(played)
+    return game
+
+
+def check_games(games: list[dict]) -> list[tuple[str, str]]:
+    notes = []
+    for clock in CLOCKS:
+        some = [g for g in games if g["clock"] == clock[0]]
+        bad = [g["problem"] for g in some if g["problem"]]
+        if bad:
+            notes.append((FIX, f"{clock[0]}: {len(bad)} of {len(some)} games failed. First: {bad[0]}."))
+        else:
+            notes.append((GOOD, f"{clock[0]}: {len(some)} games without a problem."))
+        unused = [u for g in some for u in g["unused"]]
+        if unused and sum(unused) / len(unused) > 0.6:
+            share = sum(unused) / len(unused)
+            notes.append((LOOK, f"{clock[0]}: it leaves {share:.0%} of its time unused."))
+    return notes
+
+
+# --- The request
+
+
+def request(seen: list[str], options: dict[str, dict[str, str]], notes: list[tuple[str, str]], games: list[dict]) -> str:
+    said = {line.split()[1]: line.split(" ", 2)[2] for line in seen if line.startswith("id ") and line.count(" ") > 1}
+    names = {name.lower() for name in options}
+    open_points = sum(kind == FIX for kind, _ in notes)
+    played = sum(not g["problem"] for g in games)
+    threads = "one or more" if "threads" in names else "one"
+    book = [name for name in options if "book" in name.lower()]
+    return f"""New engine: {said.get('name', '[name and version]')} (request for testing)
+
+- Engine and version: {said.get('name', '[name and version]')}
+- Estimated strength: [Elo, and how you estimated it]
+- Author and nationality: {said.get('author', '[your name]')}, [your country]
+- Open source: [yes/no, licence, link]
+- Homepage: [link]
+- Download: [link to a Windows .exe; the CCRL testers use AVX2]
+- Written by me or with AI: [how much, and with what]
+- Evaluation: [hand-written, or a network: your own or borrowed? trained on which data?]
+- Based on another engine: [no / which one; thanks to]
+- If the source is closed: [may an author the testers trust look at it in private?]
+- Settings: Hash {'can be set' if 'hash' in names else 'cannot be set'}, threads: {threads}, own book: {'option ' + ', '.join(book) if book else 'none'}
+
+Checked with engine_ready.py: {played} of {len(games)} short games against itself without a problem, \
+{open_points} open point{'' if open_points == 1 else 's'}.
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="engine", help="the engine, with its arguments")
+    parser.add_argument("--games", type=int, default=4, help="games for each of the two clocks (default 4)")
+    parser.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="games at a time")
+    parser.add_argument("--windows", type=Path, action="append", default=[], help="also look at this Windows .exe")
+    parser.add_argument("--request", type=Path, default=Path("request.txt"), help="where to write the request")
+    args = parser.parse_args()
+    if not args.command:
+        parser.error("which engine?")
+    found = shutil.which(args.command[0]) or args.command[0]
+    command = [str(Path(a).absolute()) if Path(a).is_file() else a for a in [found, *args.command[1:]]]
+    runner = re.match(r"(?i)(java|python|pypy|node|dotnet|mono|ruby)", Path(command[0]).name)
+    file = next((Path(a) for a in command[1 if runner else 0 :] if Path(a).is_file()), None)
+
+    args.request, args.windows = args.request.absolute(), [exe.absolute() for exe in args.windows]
+    if file:
+        os.chdir(file.parent)  # where a chess program would start it
+
+    notes = []
+    for exe in [*args.windows, *([file] if file and file.suffix.lower() == ".exe" else [])]:
+        notes += check_windows(exe)
+    try:
+        engine = Engine(command)
+        seen = engine.start({})
+    except (OSError, Problem) as error:
+        for kind, text in [*notes, (FIX, f"It does not start: {error}.")]:
+            print(kind, text)
+        return 1
+    engine.quit()
+    options = read_options(seen)
+    notes += check_identity(seen, file) + check_options(options)
+    size = next((name for name in options if name.lower() == "hash"), None)
+    settings = {size: "64"} if size else {}
+    notes += check_life(command, {size: "256"} if size else {})
+    print(f"Playing {2 * args.games} short games, {args.jobs} at a time ...", file=sys.stderr)
+    todo = [(clock, OPENINGS[(i + 4 * j) % len(OPENINGS)]) for j, clock in enumerate(CLOCKS) for i in range(args.games)]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        games = list(pool.map(lambda t: play(command, settings, *t), todo))
+    notes += check_games(games)
+
+    order = {FIX: 0, LOOK: 1, GOOD: 2}
+    for kind, text in sorted(notes, key=lambda note: order[note[0]]):
+        print(kind, text)
+    args.request.write_text(request(seen, options, notes, games), encoding="utf-8")
+    print(f"\nThe request is in {args.request}. Fill in the [brackets].")
+    return int(any(kind == FIX for kind, _ in notes))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

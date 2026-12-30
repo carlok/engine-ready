@@ -42,9 +42,20 @@ while True:
             print("option name OwnBook type check default true")
         if FAULT in ("no limits", "odd default"):
             print("option name Style type spin default 500", "" if FAULT == "no limits" else "min 0 max 100")
+        if "threads" in FAULT:
+            print("option name Threads type spin default 1 min 1 max 8")
+        if "network" in FAULT:
+            print("option name EvalFile type string default toy.nnue")
         print("uciok")
         if FAULT == "child":
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=subprocess.DEVNULL)
+    elif words[0] == "setoption" and words[2] == "Threads" and FAULT == "one of two threads":
+        sys.exit(1)
+    elif words[0] == "setoption" and words[2] == "EvalFile":
+        if FAULT == "network beside it" and "engine ready" in line:
+            sys.exit(1)
+        name = words[4] if FAULT == "network without a space" else line.split(" value ")[1].strip()
+        assert open(name).read() == "a network"
     elif words[0] == "isready":
         print("readyok")
     elif words[0] == "position":
@@ -103,6 +114,10 @@ FAULTS = {
     "no limits": "`Style` has no number for min and max",
     "odd default": "`Style` has 500 as default",
     "capital": "in small letters)",
+    "threads and network": None,
+    "one of two threads": "With 2 threads: it stopped running",
+    "network beside it": "With its network toy.nnue in another folder: it stopped running",
+    "network without a space": "With its network toy.nnue in another folder: it stopped running",
     "no fen": "of 12 positions given as FEN failed: castling is not allowed. First: it stopped running",
     "no en passant": "2 of 12 positions given as FEN failed: only en passant is legal. First: illegal move 0000",
     "always white": "of 12 positions given as FEN failed",
@@ -129,6 +144,7 @@ def toy(tmp_path):
     def make(fault="none"):
         script = tmp_path / "toy-1.2.py"
         script.write_text(ENGINE % fault, encoding="utf-8")
+        (tmp_path / "toy.nnue").write_text("a network")
         return [sys.executable, str(script)]
 
     return make
@@ -214,20 +230,48 @@ def test_engine_that_dies_at_its_first_move(toy, quick):
     assert engine_ready.check_life(toy("no first move"), {}) == [(FIX, "It does not play: it stopped running.")]
 
 
-def test_it_sets_the_hash(toy, quick, monkeypatch, capsys):
-    sent = []
+@pytest.fixture
+def settings(monkeypatch):
+    """The options that are set, as "name=value", start by start."""
+    starts = []
 
     class Watched(engine_ready.Engine):
-        def send(self, line):
-            sent.append(line)
-            super().send(line)
+        def start(self, options):
+            starts.append([f"{name}={value}" for name, value in options.items()])
+            return super().start(options)
 
     monkeypatch.setattr(engine_ready, "Engine", Watched)
+    return starts
+
+
+def test_it_sets_the_hash(toy, quick, settings, capsys):
     engine_ready.main(["--games", "0", *toy()])
-    assert [line for line in sent if line.startswith("setoption")] == [
-        "setoption name Hash value 256",
-        "setoption name Hash value 64",
-    ]
+    assert settings == [[], ["Hash=256"], ["Hash=64"], ["Hash=64"]]
+
+
+def test_the_options_that_are_given_are_used_everywhere(toy, quick, settings, tmp_path, capsys):
+    given = ["--option", "evalfile=toy.nnue", "--option", "Threads=3", "--games", "1"]
+    assert engine_ready.main([*given, *toy("threads and network")]) == 0, capsys.readouterr().out
+    net = f"EvalFile={tmp_path / 'toy.nnue'}"  # the whole path: it starts somewhere else
+    first, life, *others = settings
+    assert first == [] and life == ["Hash=256", net, "Threads=3"] and len(others) == 6
+    assert all(start == ["Hash=64", net, "Threads=3"] for start in others)  # and nothing else is tried
+    assert "(with EvalFile, Threads set)" in (tmp_path / "request.txt").read_text(encoding="utf-8")
+
+
+def test_a_given_hash_is_kept(toy, quick, settings, capsys):
+    engine_ready.main(["--option", "hash=32", "--games", "0", *toy()])
+    assert settings == [[], ["Hash=32"], ["Hash=32"], ["Hash=32"]]
+
+
+@pytest.mark.parametrize(
+    "option, said",
+    [("Nothing=1", "the engine has no option Nothing"), ("Hash", "write NAME=VALUE, not Hash"), ("=1", "write NAME=VALUE, not =1")],
+)
+def test_an_option_that_is_wrong(option, said, toy, quick, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        engine_ready.main(["--option", option, *toy()])
+    assert stopped.value.code == 2 and said in capsys.readouterr().err
 
 
 def test_output_that_is_not_a_screen(quick):
@@ -553,6 +597,68 @@ def test_missing_windows_program(tmp_path):
     assert engine_ready.check_windows(tmp_path / "none.exe")[0][0] == FIX
 
 
+# --- Other settings
+
+
+NET = "option name EvalFile type string default toy.nnue"
+THREADS = "option name Threads type spin default 1 min 1 max 8"
+
+
+@pytest.mark.parametrize(
+    "lines, settings, threads, networks",
+    [
+        ([NET, THREADS], {}, "Threads", ["EvalFile"]),
+        ([NET, THREADS], {"EvalFile": "x", "Threads": "3"}, None, []),
+        ([NET.replace("EvalFile", "Weights_File")], {}, None, ["Weights_File"]),
+        ([NET.replace("EvalFile", "Net Path")], {}, None, ["Net Path"]),
+        ([NET.replace("EvalFile", "Log")], {}, None, []),
+        ([NET.replace("toy.nnue", "inside.nnue")], {}, None, []),
+        ([NET.replace("toy.nnue", "<empty>")], {}, None, []),
+        ([NET.replace("toy.nnue", "")], {}, None, []),
+        ([NET.replace("toy.nnue", ".")], {}, None, []),
+        ([NET.replace("string", "check")], {}, None, []),
+        ([THREADS.replace("max 8", "max 1")], {}, None, []),
+        ([THREADS.replace("max 8", "")], {}, None, []),
+        ([], {}, None, []),
+    ],
+)
+def test_what_else_can_be_set(lines, settings, threads, networks, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "toy.nnue").touch()
+    assert engine_ready.other_settings(engine_ready.read_options(lines), settings) == (threads, networks)
+
+
+def test_other_settings(toy, quick, settings, tmp_path):
+    options = engine_ready.read_options([NET, THREADS])
+    notes = engine_ready.check_settings(toy("threads and network"), options, {"Hash": "64"})
+    said = "It plays with 2 threads. It plays with its network toy.nnue in another folder.".split(". ")
+    assert notes == [(GOOD, said[0] + "."), (GOOD, said[1])]
+    assert settings[0] == ["Hash=64", "Threads=2"]
+    hash_, net = settings[1]
+    copy = Path(net.split("=")[1])
+    assert hash_ == "Hash=64" and copy.is_absolute() and " " in copy.parent.name and copy.name == "toy.nnue"
+    assert not copy.parent.exists() and (tmp_path / "toy.nnue").exists()
+
+
+def test_two_networks_move_together(toy, quick, settings, tmp_path):
+    (tmp_path / "small").mkdir()
+    (tmp_path / "small" / "toy.nnue").write_text("a network")  # the same name in another place
+    options = engine_ready.read_options([NET, NET.replace("EvalFile", "EvalFileSmall").replace("toy", "small/toy")])
+    ((kind, text),) = engine_ready.check_settings(toy("threads and network"), options, {})
+    assert kind == GOOD and "networks toy.nnue, toy.nnue in" in text
+    first, second = (Path(setting.split("=")[1]) for setting in settings[0])
+    assert first != second and first.name == second.name == "toy.nnue"
+
+
+def test_no_room_for_a_copy_of_the_network(toy, quick, monkeypatch):
+    def full(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(engine_ready.shutil, "copyfile", full)
+    notes = engine_ready.check_settings(toy(), engine_ready.read_options([NET]), {})
+    assert notes == [(LOOK, "Its network toy.nnue in another folder was not tried: disk full.")]
+
+
 # --- Positions given as FEN
 
 
@@ -755,7 +861,7 @@ def test_request():
 def test_request_of_an_engine_that_says_little():
     text = engine_ready.request(["uciok"], {}, [], [])
     assert "[name and version]" in text and "[your name]" in text and "0 open points" in text
-    assert "Hash cannot be set, threads: one, own book: none" in text
+    assert "Hash cannot be set, threads: one, own book: none" in text and "set)" not in text
 
 
 @pytest.mark.parametrize(

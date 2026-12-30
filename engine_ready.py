@@ -45,6 +45,22 @@ CLOCKS = [("40 moves in 20 s, repeating", 20.0, 40, 0.0), ("10 s + 0.1 s per mov
 MOST_MOVES = 90
 START, OVERTIME, PATIENCE = 20, 10, 5  # seconds to wait: for uciok, after the clock is empty, after quit
 LONG_GAME = 150  # moves; some engines have room for 128 only
+# What it is, the FEN, moves after it: once for White, once for Black. An engine that overlooks a part of
+# the FEN has no legal answer here, or prefers one that is not legal: castling would be mate.
+POSITIONS = [
+    ("castling is not allowed", "8/8/8/8/8/8/7Q/k3K2R w - - 0 1", ""),
+    ("castling is not allowed", "K3k2r/7q/8/8/8/8/8/8 b - - 0 1", ""),
+    ("castling is not allowed", "8/8/8/8/8/8/1Q6/R3K1k1 w - - 0 1", ""),
+    ("castling is not allowed", "r3k1K1/1q6/8/8/8/8/8/8 b - - 0 1", ""),
+    ("castling moves the rook too", "8/8/7p/8/8/1B6/8/1k2K2R w K - 0 1", "e1g1"),
+    ("castling moves the rook too", "1K2k2r/8/1b6/8/8/7P/8/8 b k - 0 1", "e8g8"),
+    ("castling moves the rook too", "8/8/3B4/3b4/8/1P6/8/R3K2k w Q - 0 1", "e1c1"),
+    ("castling moves the rook too", "r3k2K/8/1p6/8/3B4/3b4/8/8 b q - 0 1", "e8c8"),
+    ("only en passant is legal", "8/8/8/6pP/7K/8/7k/6q1 w - g6 0 1", ""),
+    ("only en passant is legal", "6Q1/7K/8/7k/6Pp/8/8/8 b - g3 0 1", ""),
+    ("only a promotion is legal", "K7/3n3P/1k6/8/8/8/8/8 w - - 0 1", ""),
+    ("only a promotion is legal", "8/8/8/8/8/1K6/3N3p/k7 b - - 0 1", ""),
+]
 # DLLs that every Windows has. Compilers like to need others.
 WINDOWS = set(
     """kernel32 kernelbase user32 gdi32 advapi32 shell32 ole32 oleaut32 msvcrt ucrtbase ntdll ws2_32
@@ -113,6 +129,17 @@ class Engine:
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait()
+
+
+def think(engine: Engine, position: str, go: str, seconds: float) -> tuple[float, list[str]]:
+    """How long it takes for its move, and all it says until then."""
+    engine.send(f"position {position}")
+    engine.send("isready")
+    engine.wait("readyok", 30)
+    started = time.perf_counter()
+    engine.send(go)
+    when, seen = engine.wait("bestmove", seconds)
+    return when - started, seen
 
 
 def answer_in(seen: list[str]) -> str:
@@ -344,13 +371,7 @@ def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, s
     try:
         engine.start(options)
         engine.send("ucinewgame")
-        engine.send("position startpos moves e2e4")
-        engine.send("isready")
-        engine.wait("readyok", 30)
-        started = time.perf_counter()
-        engine.send("go wtime 100000 btime 100000 winc 1000 binc 1000")
-        when, _ = engine.wait("bestmove", 60)
-        took = when - started
+        took, _ = think(engine, "startpos moves e2e4", "go wtime 100000 btime 100000 winc 1000 binc 1000", 60)
         if took < 0.3:
             notes.append((LOOK, f"With 100 s + 1 s on the clock it moved after {took:.2f} s. Does it read the clock?"))
         else:
@@ -396,11 +417,8 @@ def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[s
     try:
         engine.start(options)
         engine.send("ucinewgame")
-        engine.send("position startpos moves " + " ".join(played))
-        engine.send("isready")
-        engine.wait("readyok", 30)
-        engine.send("go wtime 5000 btime 5000 winc 100 binc 100")
-        _, seen = engine.wait("bestmove", 5 + GRACE)
+        go = "go wtime 5000 btime 5000 winc 100 binc 100"
+        _, seen = think(engine, "startpos moves " + " ".join(played), go, 5 + GRACE)
         if fault := fault_in(answer_in(seen), board):
             raise Problem(fault)
     except Problem as problem:
@@ -408,6 +426,32 @@ def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[s
     finally:
         engine.quit()
     return [(GOOD, f"It still plays after {LONG_GAME} moves in one game.")]
+
+
+def check_positions(command: list[str], options: dict[str, str]) -> list[tuple[str, str]]:
+    engine, faults, tried = Engine(command), [], 0
+    try:
+        engine.start(options)
+        for what, fen, moves in POSITIONS:
+            board, given = chess.Board(fen), f"fen {fen}" + (f" moves {moves}" if moves else "")
+            for move in moves.split():
+                board.push_uci(move)
+            tried += 1
+            engine.send("ucinewgame")
+            _, seen = think(engine, given, "go wtime 3000 btime 3000 winc 100 binc 100", 3 + OVERTIME)
+            if fault := fault_in(answer_in(seen), board):
+                faults.append((what, f"{fault} after `position {given}`."))
+    except Problem as problem:
+        if not tried:
+            return [(FIX, f"It does not start: {problem}.")]
+        rest = len(POSITIONS) - tried
+        faults.append((what, f"{problem} after `position {given}`." + (f" The other {rest} were not tried." if rest else "")))
+    finally:
+        engine.quit()
+    if not faults:
+        return [(GOOD, f"It reads positions given as FEN: {tried} of {tried}.")]
+    kinds = ", ".join(dict.fromkeys(what for what, _ in faults))
+    return [(FIX, f"{len(faults)} of {len(POSITIONS)} positions given as FEN failed: {kinds}. First: {faults[0][1]}")]
 
 
 def play(command: list[str], options: dict[str, str], clock: tuple, opening: str) -> dict:
@@ -427,18 +471,13 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
             sides[side].send("ucinewgame")
         while not board.is_game_over(claim_draw=True) and turns[board.turn] < MOST_MOVES:
             side, engine = board.turn, sides[board.turn]
-            engine.send("position startpos moves " + " ".join(played))
-            engine.send("isready")
-            engine.wait("readyok", 30)
             go = f"go wtime {max(1, int(1000 * left[True]))} btime {max(1, int(1000 * left[False]))}"
             if moves_each:
                 go += f" movestogo {moves_each - turns[side] % moves_each}"
             else:
                 go += f" winc {int(1000 * increment)} binc {int(1000 * increment)}"
-            started = time.perf_counter()
-            engine.send(go)
-            when, seen = engine.wait("bestmove", left[side] + OVERTIME)
-            took, answer = when - started, answer_in(seen)
+            took, seen = think(engine, "startpos moves " + " ".join(played), go, left[side] + OVERTIME)
+            answer = answer_in(seen)
             if took > left[side] + GRACE:
                 raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
             if fault := fault_in(answer, board):
@@ -553,6 +592,7 @@ def main(given: list[str] | None = None) -> int:
     settings = {size: "64"} if size else {}
     notes += check_life(command, {size: "256"} if size else {})
     notes += check_long_game(command, settings)
+    notes += check_positions(command, settings)
     print(f"Playing {2 * args.games} short games, {args.jobs} at a time ...", file=sys.stderr)
     todo = [(clock, OPENINGS[(i + 4 * j) % len(OPENINGS)]) for j, clock in enumerate(CLOCKS) for i in range(args.games)]
     with ThreadPoolExecutor(args.jobs) as pool:

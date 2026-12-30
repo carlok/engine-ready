@@ -1023,6 +1023,7 @@ def games(problems=(), unused=()):
 
 def test_check_games():
     assert [kind for kind, _ in engine_ready.check_games(games([None, None], [0.6]))] == [GOOD, GOOD]
+    assert engine_ready.check_games([]) == []  # no game played: nothing to praise
     assert engine_ready.check_games(games([None]))[0][1] == f"{engine_ready.CLOCKS[0][0]}: 1 game without a problem."
     assert engine_ready.check_games(games([None, None]))[0][1].endswith(": 2 games without a problem.")
     notes = engine_ready.check_games(games([None, "lost on time", "it stopped running"]))

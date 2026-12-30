@@ -19,7 +19,18 @@ With Python 3.9 or newer, install the same file with `pip install https://...whl
     python engine_ready.py java -jar my-engine-1.0.jar
 
 It takes about two minutes with eight processor cores, longer with fewer. It prints what to
-fix (`FIX`), what to look at (`LOOK`) and what is fine (`ok`), and writes `request.txt`.
+fix (`FIX`), what to look at (`LOOK`) and what is fine (`ok`), and writes `request.txt`:
+
+    ❌ FIX  The file name says 1.0, the engine says 0.9.
+    ⚠️  LOOK `OwnBook` is on by default. The lists use their own openings: better off.
+    ✅ ok   Hash can be set to 256 MB (default 16).
+    ✅ ok   It reads positions given as FEN: 12 of 12.
+    ✅ ok   Nothing keeps running after `quit`.
+
+    1 to fix, 1 to look at, 3 fine.
+
+Colours and emoji are only for a screen. In a file or a pipe it is plain text. `NO_COLOR=1` turns
+them off, `FORCE_COLOR=1` turns them on.
 
 | It checks | Because |
 |---|---|
@@ -46,7 +57,32 @@ are used in every check:
 By itself, the script tries another folder only if the default of a network option is a file next to
 the engine. It cannot see whether an engine ignores the path and silently uses another network.
 
-What it does not do: measure strength, look for copied code, or check every UCI command. For
+## In a script or in CI
+
+The exit code is 0 if there is nothing to fix, 1 if there is, and 2 if the command was wrong. With
+`--json result.json` (or `--json -` for the standard output) other programs can read the result:
+
+    {
+      "format": 1,
+      "tool": "engine-ready",
+      "version": "1.0.0",
+      "engine": {"name": "Toy 0.9", "author": "Ada", "file": "toy-1.0.exe"},
+      "ready": false,
+      "counts": {"fix": 1, "look": 1, "ok": 3},
+      "notes": [{"check": "identity", "level": "fix", "text": "The file name says 1.0, the engine says 0.9."}, ...],
+      "games": [{"clock": "10 s + 0.1 s per move", "problem": null, "moves": 143}, ...]
+    }
+
+The checks are called `dlls`, `start`, `identity`, `options`, `clock-and-quit`, `long-game`,
+`positions`, `settings`, `games` and `lines`. The texts may change, these names and the levels
+`fix`, `look` and `ok` will not without a new number of the format. On GitHub, for example:
+
+    - run: pip install https://github.com/carlok/engine-ready/releases/download/v1.0.0/engine_ready-1.0.0-py3-none-any.whl
+    - run: engine-ready --games 1 --json result.json ./my-engine
+
+## What it does not do
+
+It does not measure strength, look for copied code, or check every UCI command. For
 the commands there are `fastchess --compliance` and
 [uci-test-suite](https://github.com/AnglerfishChess/uci-test-suite). Passing here does not mean
 that anyone will test your engine: that is up to the testers, and their queue is long.

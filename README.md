@@ -1,11 +1,27 @@
 # engine-ready
 
+[![Tests](https://github.com/carlok/engine-ready/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/carlok/engine-ready/actions/workflows/test.yml)
+[![PyPI](https://img.shields.io/pypi/v/engine-ready)](https://pypi.org/project/engine-ready/)
+[![Release](https://img.shields.io/github/v/release/carlok/engine-ready)](https://github.com/carlok/engine-ready/releases)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fcarlok%2Fengine-ready%2Fmain%2Fpyproject.toml)](https://github.com/carlok/engine-ready/blob/main/pyproject.toml)
+[![License](https://img.shields.io/github/license/carlok/engine-ready)](https://github.com/carlok/engine-ready/blob/main/LICENSE)
+
 Is your chess engine ready for the testers of a rating list?
 
 Testers write the same things back to authors again and again: which version is this? It loses
 on time. It does not start on my computer. How do I turn off the book? Where does the network
 come from? This script looks for those problems before you ask for a test, and prepares the
 request with the details the testers want to know.
+
+## News
+
+- **1.0.1**, 30 December 2026: on [PyPI](https://pypi.org/project/engine-ready/), so one short command is enough.
+- **1.0.0**, 30 December 2026: checks of options, promotions, FEN positions, threads, networks and
+  expected lines; colours, and JSON for other programs.
+
+All versions and their files are in the [releases](https://github.com/carlok/engine-ready/releases).
+
+## Run it
 
 With [uv](https://docs.astral.sh/uv/) it is one command, and you do not even need Python:
 
@@ -16,7 +32,7 @@ With Python 3.9 or newer:
     pip install engine-ready
     engine-ready my-engine-1.0.exe
 
-Or take only the script, `engine_ready.py`:
+Or take only the script, [`engine_ready.py`](https://github.com/carlok/engine-ready/releases/latest/download/engine_ready.py):
 
     pip install chess
     python engine_ready.py my-engine-1.0.exe
@@ -35,6 +51,8 @@ fix (`FIX`), what to look at (`LOOK`) and what is fine (`ok`), and writes `reque
 
 Colours and emoji are only for a screen. In a file or a pipe it is plain text. `NO_COLOR=1` turns
 them off, `FORCE_COLOR=1` turns them on.
+
+## What it checks
 
 | It checks | Because |
 |---|---|
@@ -94,6 +112,8 @@ that anyone will test your engine: that is up to the testers, and their queue is
 Read first how the list wants to be asked, for CCRL:
 [How to get your engine tested](http://kirill-kryukov.com/chess/discussion-board/viewtopic.php?t=11975).
 This is not an official CCRL tool.
+
+## Tests and thanks
 
 `test_engine_ready.py` puts each fault into a small engine on purpose and checks that it is
 found. It also tests every part by itself. GitHub runs it on Windows and Linux after each change

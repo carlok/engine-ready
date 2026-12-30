@@ -237,24 +237,43 @@ def check_windows(file: Path) -> list[tuple[str, str]]:
 # --- Processes and games
 
 
-def running() -> list[tuple[int, int]]:
-    """Every process on this computer, with the one that started it."""
+def running() -> dict[int, tuple[int, int, str]]:
+    """Every process on this computer: the one that started it, when, and its name."""
     if os.name == "nt":
-        ask = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"
-        command = ["powershell", "-NoProfile", "-Command", ask]
-    else:
-        command = ["ps", "-axo", "pid=,ppid="]
-    listed = subprocess.run(command, capture_output=True, text=True, check=False).stdout
-    return [tuple(map(int, line.split())) for line in listed.splitlines() if len(line.split()) == 2]
+        when = "$(if ($_.CreationDate) {$_.CreationDate.Ticks} else {0})"
+        ask = f'Get-CimInstance Win32_Process | ForEach-Object {{ "$($_.ProcessId) $($_.ParentProcessId) {when} $($_.Name)" }}'
+        command, form = ["powershell", "-NoProfile", "-Command", ask], r"\s*(\d+) (\d+) (\d+) (.+)"
+    else:  # the time is not needed: there, a process whose parent has ended gets another one
+        command, form = ["ps", "-axo", "pid=,ppid=,comm="], r"\s*(\d+)\s+(\d+)()\s+(.+)"
+    listed = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False).stdout
+    found = [match.groups() for match in map(re.compile(form).fullmatch, listed.splitlines()) if match]
+    return {int(p): (int(parent), int(when or 0), Path(name.strip()).name) for p, parent, when, name in found}
 
 
-def family(process: int) -> set[int]:
-    """This process and all it started, directly or not."""
-    pairs, found, size = running(), {process}, 0
+def family(process: int) -> set[tuple[int, int]]:
+    """This process and all it started, directly or not: number and start time.
+
+    Windows soon gives the number of an ended process to a new one. A process that is older
+    than its parent was started by an earlier owner of that number.
+    """
+    everyone = running()
+    if process not in everyone:
+        return set()
+    found, size = {process}, 0
     while len(found) > size:
         size = len(found)
-        found |= {child for child, parent in pairs if parent in found}
-    return found
+        found |= {p for p, (parent, when, _) in everyone.items() if parent in found and when >= everyone[parent][1]}
+    return {(p, everyone[p][1]) for p in found}
+
+
+def still_running(processes: set[tuple[int, int]]) -> list[str]:
+    """The names of those that have not ended after a few seconds."""
+    end = time.perf_counter() + PATIENCE
+    while True:
+        names = [name for process, (_, when, name) in running().items() if (process, when) in processes]
+        if not names or time.perf_counter() > end:
+            return sorted(names)
+        time.sleep(0.2)
 
 
 def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, str]]:
@@ -275,16 +294,15 @@ def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, s
             notes.append((LOOK, f"With 100 s + 1 s on the clock it moved after {took:.2f} s. Does it read the clock?"))
         else:
             notes.append((GOOD, f"With 100 s + 1 s on the clock it thinks for {took:.1f} s."))
-        everyone = family(engine.process.pid)
+        children = {(p, when) for p, when in family(engine.process.pid) if p != engine.process.pid}
     except Problem as problem:
         engine.quit()
         return [*notes, (FIX, f"It does not play: {problem}.")]
     if not engine.quit():
         notes.append((FIX, f"It does not stop within {PATIENCE} seconds after `quit`."))
-    time.sleep(1)
-    left = everyone & {process for process, _ in running()}
+    left = still_running(children)
     if left:
-        notes.append((FIX, f"{len(left)} of its processes keep running after `quit`."))
+        notes.append((FIX, f"{len(left)} of its processes keep running after `quit`: {', '.join(left)}."))
     else:
         notes.append((GOOD, "Nothing keeps running after `quit`."))
     return notes

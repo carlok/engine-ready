@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import chess
 import pytest
@@ -110,7 +110,7 @@ def quick(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_ready, "CLOCKS", [("repeating", 3.0, 20, 0.0), ("increment", 2.0, 0, 0.05)])
     monkeypatch.setattr(engine_ready, "MOST_MOVES", 45)
     monkeypatch.setattr(engine_ready, "OVERTIME", 1)
-    monkeypatch.setattr(engine_ready, "PATIENCE", 1)
+    monkeypatch.setattr(engine_ready, "PATIENCE", 2)
     monkeypatch.chdir(tmp_path)  # main() changes the folder; this puts it back
 
 
@@ -238,33 +238,59 @@ def test_an_engine_that_will_not_stop_is_stopped(toy):
     assert engine.process.poll() is not None
 
 
-def test_running_and_family():
+def test_running_and_family(monkeypatch):
+    monkeypatch.setattr(engine_ready, "PATIENCE", 0.5)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         time.sleep(0.5)
-        assert child.pid in {process for process, _ in engine_ready.running()}
-        assert {os.getpid(), child.pid} <= engine_ready.family(os.getpid())
-        assert os.getpid() not in engine_ready.family(child.pid)
+        everyone, mine = engine_ready.running(), engine_ready.family(os.getpid())
+        assert everyone[child.pid][0] == os.getpid() and "py" in everyone[child.pid][2].lower()
+        assert {os.getpid(), child.pid} <= {process for process, _ in mine}
+        theirs = engine_ready.family(child.pid)
+        assert child.pid in {p for p, _ in theirs} and os.getpid() not in {p for p, _ in theirs}
+        assert engine_ready.still_running(theirs)
     finally:
         child.kill()
         child.wait()
-    assert child.pid not in {process for process, _ in engine_ready.running()}
+    monkeypatch.setattr(engine_ready, "PATIENCE", 5)
+    assert engine_ready.still_running(theirs) == []
+    assert engine_ready.family(child.pid) == set()
 
 
-@pytest.mark.parametrize("system, program", [("nt", "powershell"), ("posix", "ps")])
-def test_how_it_asks_for_the_processes(system, program, monkeypatch):
+@pytest.mark.parametrize(
+    "system, program, listed",
+    [
+        ("nt", "powershell", "1 0 0 System\n20 1 500 toy.exe\n\nnot a process\n300 20 600 net helper.exe\n40 20 400 old.exe\n"),
+        ("posix", "ps", "    1     0 /sbin/init\n   20     1 /opt/toy\n\nnot a process\n  300    20 net helper\n"),
+    ],
+)
+def test_how_it_asks_for_the_processes(system, program, listed, monkeypatch):
     asked = []
 
     def run(command, **_):
         asked.append(command[0])
-        return subprocess.CompletedProcess(command, 0, stdout="  1 0\n 20 1\n\nnot a process\n300 20\n")
+        return subprocess.CompletedProcess(command, 0, stdout=listed)
 
     monkeypatch.setattr(engine_ready.subprocess, "run", run)
+    monkeypatch.setattr(engine_ready, "Path", PurePosixPath)
     monkeypatch.setattr(engine_ready.os, "name", system)
-    processes, all_of_20 = engine_ready.running(), engine_ready.family(20)
+    everyone, of_20 = engine_ready.running(), engine_ready.family(20)
     monkeypatch.undo()
-    assert processes == [(1, 0), (20, 1), (300, 20)] and all_of_20 == {20, 300}
+    assert everyone[1][0] == 0 and everyone[20][2].startswith("toy") and everyone[300][2].startswith("net helper")
+    assert {process for process, _ in of_20} == {20, 300}  # 40 is older than 20: not its child
     assert asked == [program, program]
+
+
+def test_a_new_process_with_an_old_number(monkeypatch):
+    monkeypatch.setattr(engine_ready, "PATIENCE", 0)
+    monkeypatch.setattr(engine_ready, "running", lambda: {7: (1, 900, "other.exe"), 8: (7, 950, "left.exe")})
+    assert engine_ready.still_running({(7, 100), (8, 950)}) == ["left.exe"]
+
+
+def test_it_waits_for_a_process_that_is_closing(monkeypatch):
+    answers = [{7: (1, 0, "slow")}, {7: (1, 0, "slow")}, {}]
+    monkeypatch.setattr(engine_ready, "running", lambda: answers.pop(0))
+    assert engine_ready.still_running({(7, 0)}) == [] and not answers
 
 
 # --- What it says about itself

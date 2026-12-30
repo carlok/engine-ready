@@ -45,7 +45,7 @@ them off, `FORCE_COLOR=1` turns them on.
 | twelve positions given as FEN, where only en passant, a promotion or the answer to a castling move is legal, or castling is not allowed | an engine that overlooks a part of the FEN plays an illegal move |
 | promotions in small letters | `c2c1Q` instead of `c2c1q` loses the game |
 | it plays with two threads, and with its network in another folder | testers change these settings |
-| the lines it shows are legal, start with its move, and end in mate if it says so | programs for matches warn about it |
+| the lines it shows are legal and start with its move; if they are as long as the mate they announce, they end in mate | programs for matches warn about it |
 
 On Linux or macOS, add `--windows my-engine-1.0.exe` to look at the DLLs of your Windows build too.
 

@@ -16,7 +16,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: python -m pip install build
+      - run: python -m pip install build chess pytest pytest-cov pytest-xdist
+      - run: python -m pytest -n 4 --cov=engine_ready --cov-branch --cov-fail-under=98 test_engine_ready.py
       - run: python -m build
       - run: python -m pip install dist/*.whl
       - name: The tag and the program say the same version

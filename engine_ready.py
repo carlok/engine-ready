@@ -200,8 +200,10 @@ def read_options(seen: list[str]) -> dict[str, dict]:
             for word, value in zip(parts[::2], map(str.strip, parts[1::2])):
                 if word == "var":
                     option.setdefault("var", []).append(value)
-                else:
+                elif kind == "combo":
                     option[word] = value
+                else:  # as other programs do: in "max 1024 MB" it is 1024
+                    option[word] = value.split(" ")[0]
     return options
 
 
@@ -232,7 +234,7 @@ def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
 
 
 def number(text: str | None, otherwise: int) -> int:
-    return int(text) if text and re.fullmatch(r"-?\d+", text) else otherwise
+    return int(text) if text and re.fullmatch(r"[-+]?\d+", text) else otherwise
 
 
 def fault_in_option(option: dict) -> str | None:
@@ -466,32 +468,39 @@ def check_settings(command: list[str], options: dict[str, dict], settings: dict[
     """Whether it still plays with two threads, and with its network in a folder with a space in the name."""
     threads, networks = other_settings(options, settings)
     tries = [("2 threads", {threads: "2"})] if threads else []
-    notes, folders, copies = [], [], {}
     files = [Path(options[name]["default"]) for name in networks]
-    moved = f"its network{'s' * (len(files) > 1)} {', '.join(file.name for file in files)} in another folder"
+    moved = f"network{'s' * (len(files) > 1)} {', '.join(file.name for file in files)} in another folder"
+    notes, folders, copies = [], [], {}
     try:
-        for name, file in zip(networks, files):
-            folders.append(tempfile.mkdtemp(prefix="engine ready "))
-            copies[name] = str(Path(folders[-1], file.name))
-            shutil.copyfile(file, copies[name])
-        tries += [(moved, copies)] if copies else []
-    except OSError as error:
-        notes.append((LOOK, f"{moved[0].upper()}{moved[1:]} was not tried: {error}."))
-    board = chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
-    for what, extra in tries:
-        engine = Engine(command)
         try:
-            engine.start({**settings, **extra})
-            engine.send("ucinewgame")
-            _, seen = think(engine, "startpos moves e2e4", "go wtime 5000 btime 5000 winc 100 binc 100", 5 + OVERTIME)
-            fault = fault_in(answer_in(seen), board)
-        except Problem as problem:
-            fault = str(problem)
-        finally:
-            engine.quit()
-        notes.append((FIX, f"With {what}: {fault}.") if fault else (GOOD, f"It plays with {what}."))
-    for folder in folders:
-        shutil.rmtree(folder, ignore_errors=True)
+            for name, file in zip(networks, files):
+                folders.append(tempfile.mkdtemp(prefix="engine ready "))
+                if not folders[-1].isascii():
+                    raise OSError(f"many engines cannot read the letters in {folders[-1]}")
+                for part in file.absolute().parent.glob("*"):  # some have a second file, like net.onnx.data
+                    if part.name.startswith(file.name) and part.is_file():
+                        shutil.copyfile(part, Path(folders[-1], part.name))
+                copies[name] = str(Path(folders[-1], file.name))
+            tries += [(f"its {moved}", copies)] if copies else []
+        except OSError as error:
+            notes.append((LOOK, f"Its {moved} was not tried: {error}."))
+        board = chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        for what, extra in tries:
+            engine = Engine(command)
+            try:
+                engine.start({**settings, **extra})
+                engine.send("ucinewgame")
+                go = "go wtime 5000 btime 5000 winc 100 binc 100"
+                _, seen = think(engine, "startpos moves e2e4", go, 5 + GRACE)
+                fault = fault_in(answer_in(seen), board)
+            except Problem as problem:
+                fault = str(problem)
+            finally:
+                engine.quit()
+            notes.append((FIX, f"With {what}: {fault}.") if fault else (GOOD, f"It plays with {what}."))
+    finally:
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
     return notes
 
 
@@ -505,7 +514,7 @@ def check_positions(command: list[str], options: dict[str, str]) -> list[tuple[s
                 board.push_uci(move)
             tried += 1
             engine.send("ucinewgame")
-            _, seen = think(engine, given, "go wtime 3000 btime 3000 winc 100 binc 100", 3 + OVERTIME)
+            _, seen = think(engine, given, "go wtime 3000 btime 3000 winc 100 binc 100", 3 + GRACE)
             if fault := fault_in(answer_in(seen), board):
                 faults.append((what, f"{fault} after `position {given}`."))
     except Problem as problem:
@@ -627,8 +636,10 @@ def faults_in_lines(board: chess.Board, seen: list[str]) -> dict[str, str]:
 
 def check_lines(games: list[dict]) -> list[tuple[str, str]]:
     said = [(board, seen) for game in games for board, seen in game["said"]]
-    if not any(" pv " in line for _, seen in said for line in seen):
-        return []
+    if not any(read_line(line)[0] for _, seen in said for line in seen):
+        words = (line for _, seen in said for line in seen if re.match(r"info (?!.*\bstring\b).*\bpv \S", line))
+        unread = next(words, None)
+        return [(LOOK, f"Its expected lines are not moves like e2e4. First: `{unread}`.")] if unread else []
     found = [faults_in_lines(board, seen) for board, seen in said]
     notes = []
     for kind, text in (

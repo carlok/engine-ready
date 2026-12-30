@@ -40,6 +40,8 @@ while True:
         print("option name Hash type spin default 16 min 1 max", 64 if FAULT == "small hash" else 1024)
         if FAULT == "book":
             print("option name OwnBook type check default true")
+        if FAULT in ("no limits", "odd default"):
+            print("option name Style type spin default 500", "" if FAULT == "no limits" else "min 0 max 100")
         print("uciok")
         if FAULT == "child":
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=subprocess.DEVNULL)
@@ -78,6 +80,8 @@ FAULTS = {
     "no version": "No version number in its name",
     "small hash": "Hash cannot be set to 256 MB",
     "book": "`OwnBook` is on by default",
+    "no limits": "`Style` has no number for min and max",
+    "odd default": "`Style` has 500 as default",
     "instant": "Does it read the clock?",
     "crash": "it stopped running",
     "late": "lost on time",
@@ -293,6 +297,31 @@ def test_it_waits_for_a_process_that_is_closing(monkeypatch):
     assert engine_ready.still_running({(7, 0)}) == [] and not answers
 
 
+# --- The move
+
+
+@pytest.mark.parametrize(
+    "answer, fault",
+    [
+        ("h2h1q", None),
+        ("h2h1n", None),
+        ("h2h1Q", "illegal move h2h1Q (it must be h2h1q, in small letters)"),
+        ("H2H1Q", "illegal move H2H1Q (it must be h2h1q, in small letters)"),
+        ("h2h1", "illegal move h2h1"),
+        ("h2h1K", "illegal move h2h1K"),
+        ("0000", "illegal move 0000"),
+        ("", "illegal move (none)"),
+    ],
+)
+def test_fault_in_a_move(answer, fault):
+    assert engine_ready.fault_in(answer, chess.Board("8/8/8/8/8/1K6/3N3p/k7 b - - 0 1")) == fault
+
+
+def test_answer():
+    assert engine_ready.answer_in(["info depth 1", "bestmove e2e4 ponder e7e5"]) == "e2e4"
+    assert engine_ready.answer_in(["bestmove"]) == ""
+
+
 # --- What it says about itself
 
 
@@ -344,15 +373,64 @@ def test_read_options():
         HASH,
         "option name Skill Level type spin default 20 min 0 max 20",
         "option name Clear Hash type button",
-        "option name Style type combo default Normal var Solid var Normal",
+        "option name Style type combo default Very Solid var Very Solid var Normal",
         "option name File type string default <empty>",
+        r"option name Net type string default C:\my nets\max 5 net.nnue",
+        "option name Log type string default",
+        "option name Offset  type spin  min -5 max 5 default -1",
+        "option name Ponder type check default false",
         "option broken",
     ]
     options = engine_ready.read_options(seen)
     assert options["Hash"] == {"type": "spin", "default": "16", "min": "1", "max": "1024"}
     assert options["Skill Level"]["default"] == "20" and options["Clear Hash"] == {"type": "button"}
-    assert options["Style"]["default"] == "Normal" and options["File"]["default"] == "<empty>"
-    assert len(options) == 5
+    assert options["Style"] == {"type": "combo", "default": "Very Solid", "var": ["Very Solid", "Normal"]}
+    assert options["File"]["default"] == "<empty>" and options["Log"]["default"] == ""
+    assert options["Net"] == {"type": "string", "default": r"C:\my nets\max 5 net.nnue"}
+    assert options["Offset"] == {"type": "spin", "default": "-1", "min": "-5", "max": "5"}
+    assert options["Ponder"] == {"type": "check", "default": "false"} and len(options) == 9
+
+
+@pytest.mark.parametrize(
+    "line, kind, part",
+    [
+        ("spin default 5", FIX, "`Style` has no number for min and max"),
+        ("spin default 5 min 0", FIX, "`Style` has no number for max"),
+        ("spin min 0 max 9", FIX, "`Style` has no number for default"),
+        ("spin default auto min 0 max 9", FIX, "`Style` has no number for default"),
+        ("spin default 500 min 0 max 100", FIX, "`Style` has 500 as default, but allows 0 to 100"),
+        ("spin default -1 min 0 max 100", FIX, "`Style` has -1 as default, but allows 0 to 100"),
+        ("spin default 5 min 9 max 0", FIX, "`Style` has 9 as min and 0 as max"),
+        ("check", FIX, "`Style` has neither true nor false as default"),
+        ("check default True", FIX, "`Style` has neither true nor false as default"),
+        ("combo default Wild var Solid var Normal", LOOK, "`Style` has Wild as default, which is not in its list"),
+        ("combo default solid var Solid var Normal", None, ""),
+        ("combo var Solid", None, ""),
+        ("spin default 0 min 0 max 0", None, ""),
+        ("spin default -3 min -5 max +5", None, ""),
+        ("spin default 0.5 min 0 max 1.5", None, ""),
+        ("spin default 1 min 0 max 99999999999", None, ""),
+        ("check default true", None, ""),
+        ("string", None, ""),
+        ("string default", None, ""),
+        ("button", None, ""),
+    ],
+)
+def test_declarations(line, kind, part):
+    notes = engine_ready.check_declarations(["id name Toy", HASH, f"option name Style type {line}", "uciok"])
+    assert [k for k, _ in notes] == ([kind] if kind else []) and all(part in text for _, text in notes), notes
+
+
+def test_many_wrong_declarations_make_one_remark():
+    lines = [f"option name P{i} type spin default 5" for i in range(5)]
+    ((kind, text),) = engine_ready.check_declarations(lines)
+    assert kind == FIX and text.startswith("5 options ") and "`P2`" in text and "`P3`" not in text
+    assert text.endswith(", and 2 more.")
+
+
+def test_option_lines_that_cannot_be_read():
+    notes = engine_ready.check_declarations(["option broken", "option name NoType", "optional", HASH])
+    assert notes == [(LOOK, "Not a complete option: `option broken`."), (LOOK, "Not a complete option: `option name NoType`.")]
 
 
 @pytest.mark.parametrize(
@@ -365,6 +443,9 @@ def test_read_options():
         (["option name Hash type spin default 512 min 512 max 1024"], FIX, "only from 512 to 1024"),
         (["option name Hash type spin default 256 min 256 max 1024"], GOOD, "Hash can be set"),
         (["option name Hash type string default big"], FIX, "Hash cannot be set to 256 MB"),
+        (["option name Hash type spin default 16"], LOOK, "does not say how large it may be"),
+        (["option name Hash type spin default 16 min 1"], LOOK, "does not say how large it may be"),
+        (["option name Hash type spin default 16 max 1024"], GOOD, "Hash can be set"),
         ([HASH, "option name Threads type spin default 4 min 1 max 8"], LOOK, "more than one thread"),
         ([HASH, "option name OwnBook type check default true"], LOOK, "`OwnBook` is on"),
         ([HASH, "option name Learning type check default true"], LOOK, "`Learning` is on"),

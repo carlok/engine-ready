@@ -115,6 +115,21 @@ class Engine:
                 self.process.wait()
 
 
+def answer_in(seen: list[str]) -> str:
+    """The move in the last line, or nothing."""
+    return (seen[-1].split() + [""])[1]
+
+
+def fault_in(answer: str, board: chess.Board) -> str | None:
+    """What is wrong with this move, if anything."""
+    legal = {move.uci() for move in board.legal_moves}
+    if answer in legal:
+        return None
+    if answer.lower() in legal:
+        return f"illegal move {answer} (it must be {answer.lower()}, in small letters)"
+    return f"illegal move {answer or '(none)'}"
+
+
 # --- What the engine says about itself
 
 
@@ -126,13 +141,24 @@ def version_in(text: str) -> str | None:
     return found.group() if found else None
 
 
-def read_options(seen: list[str]) -> dict[str, dict[str, str]]:
+OPTION = re.compile(r"option\s+name\s+(.+?)\s+type\s+(\w+)\s*(.*)")
+WORDS = {"spin": "default|min|max", "check": "default", "combo": "default|var"}
+
+
+def read_options(seen: list[str]) -> dict[str, dict]:
     options = {}
-    for line in seen:
-        if match := re.match(r"option name (.+?) type (\w+)(.*)", line):
-            name, kind, rest = match.groups()
-            values = dict(re.findall(r"\b(default|min|max) (\S+)", rest))
-            options[name] = {"type": kind, **values}
+    for name, kind, rest in (match.groups() for match in map(OPTION.fullmatch, seen) if match):
+        option = options[name] = {"type": kind}
+        if kind == "string":  # it may hold any word
+            if rest.split(" ")[0] == "default":
+                option["default"] = rest[8:].strip()
+        elif kind in WORDS:
+            _, *parts = re.split(rf"(?:^|\s)({WORDS[kind]})(?=\s|$)", rest)
+            for word, value in zip(parts[::2], map(str.strip, parts[1::2])):
+                if word == "var":
+                    option.setdefault("var", []).append(value)
+                else:
+                    option[word] = value
     return options
 
 
@@ -162,12 +188,47 @@ def number(text: str | None, otherwise: int) -> int:
     return int(text) if text and re.fullmatch(r"-?\d+", text) else otherwise
 
 
-def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
+def fault_in_option(option: dict) -> str | None:
+    """Why another program could refuse this option."""
+    if option["type"] == "check" and option.get("default") not in ("true", "false"):
+        return "has neither true nor false as default"
+    if option["type"] == "spin":
+        given = {word: option.get(word, "") for word in ("default", "min", "max")}
+        missing = [word for word, value in given.items() if not re.fullmatch(r"[-+]?\d+(\.\d+)?", value)]
+        if missing:
+            return f"has no number for {' and '.join(missing)}"
+        value, low, high = map(float, given.values())
+        if low > high:
+            return f"has {given['min']} as min and {given['max']} as max"
+        if not low <= value <= high:
+            return f"has {given['default']} as default, but allows {given['min']} to {given['max']}"
+    return None
+
+
+def check_declarations(seen: list[str]) -> list[tuple[str, str]]:
+    """Whether other programs understand the options. fastchess plays no game at all if one is wrong."""
+    notes, options = [], read_options(seen)
+    faults = [f"`{name}` {fault}" for name, option in options.items() if (fault := fault_in_option(option))]
+    if faults:
+        more = f", and {len(faults) - 3} more" if len(faults) > 3 else ""
+        start = "1 option" if len(faults) == 1 else f"{len(faults)} options"
+        notes.append((FIX, f"{start} that a program for matches may refuse: {', '.join(faults[:3])}{more}."))
+    for name, option in options.items():
+        choices = [choice.lower() for choice in option.get("var", [])]
+        if option["type"] == "combo" and option.get("default", "").lower() not in ["", *choices]:
+            notes.append((LOOK, f"`{name}` has {option['default']} as default, which is not in its list."))
+    unread = [line for line in seen if line.split(" ")[0] == "option" and not OPTION.fullmatch(line)]
+    return notes + [(LOOK, f"Not a complete option: `{line}`.") for line in unread]
+
+
+def check_options(options: dict[str, dict]) -> list[tuple[str, str]]:
     notes = []
     by_name = {name.lower(): option for name, option in options.items()}
     size = by_name.get("hash")
     if not size:
         notes.append((LOOK, "No `Hash` option. The lists give every engine the same amount, usually 256 MB."))
+    elif size["type"] == "spin" and "max" not in size:
+        notes.append((LOOK, "`Hash` does not say how large it may be. The usual setting is 256 MB."))
     else:
         low, high = number(size.get("min"), 1), number(size.get("max"), 0)
         if low <= 256 <= high:
@@ -340,9 +401,8 @@ def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[s
         engine.wait("readyok", 30)
         engine.send("go wtime 5000 btime 5000 winc 100 binc 100")
         _, seen = engine.wait("bestmove", 5 + GRACE)
-        answer = (seen[-1].split() + [""])[1]
-        if answer not in {move.uci() for move in board.legal_moves}:
-            raise Problem(f"illegal move {answer or '(none)'}")
+        if fault := fault_in(answer_in(seen), board):
+            raise Problem(fault)
     except Problem as problem:
         return [(FIX, f"After {LONG_GAME} moves in one game: {problem}.")]
     finally:
@@ -378,11 +438,11 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
             started = time.perf_counter()
             engine.send(go)
             when, seen = engine.wait("bestmove", left[side] + OVERTIME)
-            took, answer = when - started, (seen[-1].split() + [""])[1]
+            took, answer = when - started, answer_in(seen)
             if took > left[side] + GRACE:
                 raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
-            if answer not in {move.uci() for move in board.legal_moves}:
-                raise Problem(f"illegal move {answer or '(none)'} in {board.fen()}")
+            if fault := fault_in(answer, board):
+                raise Problem(f"{fault} in {board.fen()}")
             board.push_uci(answer)
             played.append(answer)
             turns[side] += 1
@@ -421,7 +481,7 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
 # --- The request
 
 
-def request(seen: list[str], options: dict[str, dict[str, str]], notes: list[tuple[str, str]], games: list[dict]) -> str:
+def request(seen: list[str], options: dict[str, dict], notes: list[tuple[str, str]], games: list[dict]) -> str:
     said = {line.split()[1]: line.split(" ", 2)[2] for line in seen if line.startswith("id ") and line.count(" ") > 1}
     names = {name.lower() for name in options}
     open_points = sum(kind == FIX for kind, _ in notes)
@@ -488,7 +548,7 @@ def main(given: list[str] | None = None) -> int:
         return 1
     engine.quit()
     options = read_options(seen)
-    notes += check_identity(seen, file) + check_options(options)
+    notes += check_identity(seen, file) + check_declarations(seen) + check_options(options)
     size = next((name for name in options if name.lower() == "hash"), None)
     settings = {size: "64"} if size else {}
     notes += check_life(command, {size: "256"} if size else {})

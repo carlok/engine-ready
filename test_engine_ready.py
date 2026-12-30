@@ -956,6 +956,8 @@ def games(problems=(), unused=()):
 
 def test_check_games():
     assert [kind for kind, _ in engine_ready.check_games(games([None, None], [0.6]))] == [GOOD, GOOD]
+    assert engine_ready.check_games(games([None]))[0][1] == f"{engine_ready.CLOCKS[0][0]}: 1 game without a problem."
+    assert engine_ready.check_games(games([None, None]))[0][1].endswith(": 2 games without a problem.")
     notes = engine_ready.check_games(games([None, "lost on time", "it stopped running"]))
     assert all(kind == FIX and "2 of 3 games failed. First: lost on time." in text for kind, text in notes)
     only_the_first = [*games([None])[1:], *games(["late"])[:1]]

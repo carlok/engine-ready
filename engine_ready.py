@@ -577,7 +577,7 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
         if bad:
             notes.append((FIX, f"{clock[0]}: {len(bad)} of {len(some)} games failed. First: {bad[0]}."))
         else:
-            notes.append((GOOD, f"{clock[0]}: {len(some)} games without a problem."))
+            notes.append((GOOD, f"{clock[0]}: {len(some)} game{'s' * (len(some) != 1)} without a problem."))
         unused = [u for g in some for u in g["unused"]]
         if unused and sum(unused) / len(unused) > 0.6:
             share = sum(unused) / len(unused)

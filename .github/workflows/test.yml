@@ -34,8 +34,8 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install chess
-      - run: gh release download v0.8.0 --repo carlok/labzero --pattern labzero-windows-x86_64-avx2.exe
+      - run: gh release download v0.8.0 --repo carlok/labzero --pattern labzero-0.8.0-windows-x86_64-avx2.exe
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: python engine_ready.py labzero-windows-x86_64-avx2.exe
+      - run: python engine_ready.py labzero-0.8.0-windows-x86_64-avx2.exe
       - run: python -c "print(open('request.txt', encoding='utf-8').read())"

@@ -180,6 +180,10 @@ def test_engine_that_never_answers_is_stopped(toy, quick, monkeypatch, capsys):
     assert len(started) == 1 and started[0].poll() is not None
 
 
+def test_engine_that_dies_at_its_first_move(toy, quick):
+    assert engine_ready.check_life(toy("no first move"), {}) == [(FIX, "It does not play: it stopped running.")]
+
+
 def test_it_sets_the_hash(toy, quick, monkeypatch, capsys):
     sent = []
 

@@ -6,6 +6,7 @@
 
 import contextlib
 import io
+import json
 import os
 import re
 import struct
@@ -293,6 +294,88 @@ def test_output_that_is_not_a_screen(quick):
     with contextlib.redirect_stdout(io.StringIO()) as shown:
         assert engine_ready.main(["no-such-engine"]) == 1
     assert "It does not start" in shown.getvalue()
+
+
+# --- What it shows
+
+
+class Screen(io.StringIO):
+    encoding, screen = "utf-8", True
+
+    def isatty(self):
+        return self.screen
+
+
+NOTES = [("life", GOOD, "good"), ("games", FIX, "bad"), ("options", LOOK, "odd"), ("identity", GOOD, "fine")]
+PLAIN = "FIX  bad\nLOOK odd\nok   good\nok   fine\n\n1 to fix, 1 to look at, 2 fine.\n"
+IN_COLOUR = "\033[31mFIX \033[0m bad\n\033[33mLOOK\033[0m odd\n\033[32mok  \033[0m good\n\033[32mok  \033[0m fine\n\n1 to"
+
+
+@pytest.fixture
+def shown(monkeypatch):
+    def show(system="posix", encoding="utf-8", screen=True, **environment):
+        for name in ("NO_COLOR", "FORCE_COLOR", "WT_SESSION", "TERM"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
+        stream = Screen()
+        stream.encoding, stream.screen = encoding, screen
+        monkeypatch.setattr(engine_ready.os, "name", system)
+        monkeypatch.setattr(engine_ready.os, "system", lambda command: 0)
+        engine_ready.show(NOTES, stream)
+        monkeypatch.undo()
+        return stream.getvalue()
+
+    return show
+
+
+def test_a_screen_gets_colours_and_emoji(shown):
+    first, second, third, *_ = shown().splitlines()
+    assert first == "\u274c \033[31mFIX \033[0m bad" and second == "\u26a0\ufe0f  \033[33mLOOK\033[0m odd"
+    assert third == "\u2705 \033[32mok  \033[0m good"
+    assert shown(system="nt", WT_SESSION="1") == shown(screen=False, FORCE_COLOR="1") == shown()
+
+
+def test_a_screen_that_cannot_show_emoji_gets_colours(shown):
+    assert shown(encoding="cp1252").startswith(IN_COLOUR) and shown(encoding=None).startswith(IN_COLOUR)
+    assert shown(system="nt").startswith(IN_COLOUR)  # the old Windows console
+
+
+def test_everything_else_gets_plain_text(shown):
+    assert shown(screen=False) == shown(NO_COLOR="1") == shown(NO_COLOR="1", FORCE_COLOR="1") == shown(TERM="dumb") == PLAIN
+
+
+def test_json_in_a_file(toy, quick, tmp_path, capsys):
+    assert engine_ready.main(["--games", "1", "--json", "result.json", *toy("small hash")]) == 1
+    assert "FIX  Hash cannot be set" in capsys.readouterr().out
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert (result["format"], result["tool"], result["version"]) == (1, "engine-ready", engine_ready.__version__)
+    assert result["ready"] is False and result["engine"] == {"name": "Toy 1.2", "author": "Tester", "file": "toy-1.2.py"}
+    assert result["notes"][0] == {
+        "check": "options", "level": "fix", "text": "Hash cannot be set to 256 MB, only from 1 to 64."
+    }  # fmt: skip
+    counts = {level: sum(note["level"] == level for note in result["notes"]) for level in ("fix", "look", "ok")}
+    assert result["counts"] == counts and counts["fix"] == 1
+    assert {note["check"] for note in result["notes"]} == {
+        "identity", "options", "clock-and-quit", "long-game", "positions", "games", "lines"
+    }  # fmt: skip
+    assert [(game["clock"], game["problem"]) for game in result["games"]] == [("repeating", None), ("increment", None)]
+    assert all(set(game) == {"clock", "problem", "moves"} and game["moves"] > 10 for game in result["games"])
+
+
+def test_json_on_the_screen_is_alone_there(toy, quick, capsys):
+    assert engine_ready.main(["--games", "0", "--json", "-", *toy("accent")]) == 0
+    shown = capsys.readouterr()
+    result = json.loads(shown.out)
+    assert result["ready"] is True and result["engine"]["name"] == "\u0160ah 1.2" and result["games"] == []
+    assert "ok   It reads positions" in shown.err and "The request is in" in shown.err
+
+
+def test_json_of_an_engine_that_does_not_start(quick, tmp_path):
+    assert engine_ready.main(["--json", "result.json", "no-such-engine"]) == 1
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["ready"] is False and result["engine"] == {"name": None, "author": None, "file": None}
+    assert [(note["check"], note["level"]) for note in result["notes"]] == [("start", "fix")] and result["games"] == []
 
 
 # --- Talking to the engine

@@ -15,6 +15,7 @@ request with the details the testers want to know.
 
 ## News
 
+- **1.0.2**, 30 December 2026: only this page is new, here and on PyPI. The checks are the same.
 - **1.0.1**, 30 December 2026: on [PyPI](https://pypi.org/project/engine-ready/), so one short command is enough.
 - **1.0.0**, 30 December 2026: checks of options, promotions, FEN positions, threads, networks and
   expected lines; colours, and JSON for other programs.
@@ -87,7 +88,7 @@ The exit code is 0 if there is nothing to fix, 1 if there is, and 2 if the comma
     {
       "format": 1,
       "tool": "engine-ready",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "engine": {"name": "Toy 0.9", "author": "Ada", "file": "toy-1.0.exe"},
       "ready": false,
       "counts": {"fix": 1, "look": 1, "ok": 3},

@@ -40,8 +40,11 @@ jobs:
       - run: python -c "print(open('request.txt', encoding='utf-8').read())"
 
   package:
-    name: the package
-    runs-on: ubuntu-latest
+    name: the package on Windows, Python 3.9
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

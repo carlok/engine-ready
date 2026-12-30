@@ -22,8 +22,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install chess pytest pytest-xdist
-      - run: python -m pytest -v -n 4 test_engine_ready.py
+      - run: python -m pip install chess pytest pytest-cov pytest-xdist
+      - run: python -m pytest -v -n 4 --cov=engine_ready --cov-branch --cov-report=term-missing --cov-fail-under=98 test_engine_ready.py
 
   engine:
     name: a real engine on Windows

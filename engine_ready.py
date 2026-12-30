@@ -43,6 +43,7 @@ OPENINGS = [
 # What the lists play, shortened: (name, seconds, moves until the clock is refilled, increment)
 CLOCKS = [("40 moves in 20 s, repeating", 20.0, 40, 0.0), ("10 s + 0.1 s per move", 10.0, 0, 0.1)]
 MOST_MOVES = 90
+START, OVERTIME, PATIENCE = 20, 10, 5  # seconds to wait: for uciok, after the clock is empty, after quit
 LONG_GAME = 150  # moves; some engines have room for 128 only
 # DLLs that every Windows has. Compilers like to need others.
 WINDOWS = set(
@@ -60,7 +61,7 @@ class Engine:
     def __init__(self, command: list[str]) -> None:
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1, errors="replace",
+            text=True, bufsize=1, encoding="utf-8", errors="replace",
         )  # fmt: skip
         self.lines: queue.Queue[tuple[float, str | None]] = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -93,18 +94,18 @@ class Engine:
 
     def start(self, options: dict[str, str]) -> list[str]:
         self.send("uci")
-        _, seen = self.wait("uciok", 20)
+        _, seen = self.wait("uciok", START)
         for name, value in options.items():
             self.send(f"setoption name {name} value {value}")
         self.send("isready")
         self.wait("readyok", 30)
         return seen
 
-    def quit(self, seconds: float = 5) -> bool:
+    def quit(self, seconds: float | None = None) -> bool:
         """Whether it ends by itself when told to."""
         try:
             self.send("quit")
-            self.process.wait(seconds)
+            self.process.wait(PATIENCE if seconds is None else seconds)
             return True
         except (Problem, subprocess.TimeoutExpired):
             return self.process.poll() is not None
@@ -156,6 +157,10 @@ def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
     return notes
 
 
+def number(text: str | None, otherwise: int) -> int:
+    return int(text) if text and re.fullmatch(r"-?\d+", text) else otherwise
+
+
 def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
     notes = []
     by_name = {name.lower(): option for name, option in options.items()}
@@ -163,12 +168,12 @@ def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
     if not size:
         notes.append((LOOK, "No `Hash` option. The lists give every engine the same amount, usually 256 MB."))
     else:
-        low, high = int(size.get("min", 1)), int(size.get("max", 0))
+        low, high = number(size.get("min"), 1), number(size.get("max"), 0)
         if low <= 256 <= high:
             notes.append((GOOD, f"Hash can be set to 256 MB (default {size.get('default')})."))
         else:
             notes.append((FIX, f"Hash cannot be set to 256 MB, only from {low} to {high}."))
-    if int(by_name.get("threads", {}).get("default", 1)) > 1:
+    if number(by_name.get("threads", {}).get("default"), 1) > 1:
         notes.append((LOOK, "It uses more than one thread by default. Most games are played with one."))
     on = [n for n, o in options.items() if o["type"] == "check" and o.get("default", "").lower() == "true"]
     for name in on:
@@ -188,8 +193,8 @@ def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
 
 def needed_dlls(data: bytes) -> list[str]:
     """Names in the import table of a Windows program."""
-    pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[:2] != b"MZ" or data[pe : pe + 4] != b"PE\0\0":
+    pe = struct.unpack_from("<I", data, 0x3C)[0] if data[:2] == b"MZ" and len(data) >= 0x40 else len(data)
+    if data[pe : pe + 4] != b"PE\0\0":
         raise ValueError("not a Windows program")
     sections, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
     head = pe + 24
@@ -274,7 +279,7 @@ def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, s
         engine.quit()
         return [*notes, (FIX, f"It does not play: {problem}.")]
     if not engine.quit():
-        notes.append((FIX, "It does not stop within 5 seconds after `quit`."))
+        notes.append((FIX, f"It does not stop within {PATIENCE} seconds after `quit`."))
     time.sleep(1)
     left = everyone & {process for process, _ in running()}
     if left:
@@ -353,7 +358,7 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
                 go += f" winc {int(1000 * increment)} binc {int(1000 * increment)}"
             started = time.perf_counter()
             engine.send(go)
-            when, seen = engine.wait("bestmove", left[side] + 10)
+            when, seen = engine.wait("bestmove", left[side] + OVERTIME)
             took, answer = when - started, (seen[-1].split() + [""])[1]
             if took > left[side] + GRACE:
                 raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
@@ -423,20 +428,27 @@ Checked with engine_ready.py: {played} of {len(games)} short games against itsel
 """
 
 
-def main() -> int:
+def find_engine(given: list[str]) -> tuple[list[str], Path | None]:
+    """The command with full paths, and the file that is the engine."""
+    found = shutil.which(given[0]) or given[0]
+    command = [str(Path(a).absolute()) if Path(a).is_file() else a for a in [found, *given[1:]]]
+    runner = re.match(r"(?i)(java|python|pypy|node|dotnet|mono|ruby)", Path(command[0]).name)
+    return command, next((Path(a) for a in command[1 if runner else 0 :] if Path(a).is_file()), None)
+
+
+def main(given: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="engine", help="the engine, with its arguments")
     parser.add_argument("--games", type=int, default=4, help="games for each of the two clocks (default 4)")
     parser.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="games at a time")
     parser.add_argument("--windows", type=Path, action="append", default=[], help="also look at this Windows .exe")
     parser.add_argument("--request", type=Path, default=Path("request.txt"), help="where to write the request")
-    args = parser.parse_args()
+    args = parser.parse_args(given)
     if not args.command:
         parser.error("which engine?")
-    found = shutil.which(args.command[0]) or args.command[0]
-    command = [str(Path(a).absolute()) if Path(a).is_file() else a for a in [found, *args.command[1:]]]
-    runner = re.match(r"(?i)(java|python|pypy|node|dotnet|mono|ruby)", Path(command[0]).name)
-    file = next((Path(a) for a in command[1 if runner else 0 :] if Path(a).is_file()), None)
+    command, file = find_engine(args.command)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # not every screen can show every name
 
     args.request, args.windows = args.request.absolute(), [exe.absolute() for exe in args.windows]
     if file:
@@ -445,10 +457,13 @@ def main() -> int:
     notes = []
     for exe in [*args.windows, *([file] if file and file.suffix.lower() == ".exe" else [])]:
         notes += check_windows(exe)
+    engine = None
     try:
         engine = Engine(command)
         seen = engine.start({})
     except (OSError, Problem) as error:
+        if engine:
+            engine.quit()
         for kind, text in [*notes, (FIX, f"It does not start: {error}.")]:
             print(kind, text)
         return 1

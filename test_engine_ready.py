@@ -1,31 +1,41 @@
-"""Each fault is put into a small engine on purpose, and the check has to find it.
+"""Unit tests, and a small engine with one fault at a time that the check has to find.
 
     python -m pytest test_engine_ready.py
+    python -m pytest --cov=engine_ready --cov-branch --cov-report=term-missing
 """
 
+import contextlib
+import io
+import os
+import re
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import chess
 import pytest
 
 import engine_ready
+from engine_ready import FIX, GOOD, LOOK
 
 HERE = Path(__file__).parent
 ENGINE = '''
 import random, subprocess, sys, time
 import chess
+sys.stdout.reconfigure(encoding="utf-8")
 FAULT = "%s"
 board, moves = chess.Board(), 0
-name = "Toy" if FAULT == "no version" else "Toy 1.2"
+name = {"no version": "Toy", "accent": "\u0160ah 1.2"}.get(FAULT, "Toy 1.2")
 while True:
     line = sys.stdin.readline()
     if not line:
         break
     words = line.split()
     if words[0] == "uci":
+        if FAULT == "silent":
+            time.sleep(60)
         print("id name", name, "\\nid author Tester")
         print("option name Hash type spin default 16 min 1 max", 64 if FAULT == "small hash" else 1024)
         if FAULT == "book":
@@ -42,8 +52,10 @@ while True:
     elif words[0] == "go":
         moves += 1
         clock = int(words[words.index("wtime" if board.turn else "btime") + 1]) / 1000
-        if clock > 50:
-            time.sleep(0.5)
+        if FAULT == "no first move":
+            sys.exit(1)
+        elif clock > 50:
+            time.sleep(0 if FAULT == "instant" else 0.5)
         elif FAULT == "crash" and moves > 5:
             sys.exit(1)
         elif FAULT == "late" and moves > 5:
@@ -53,6 +65,8 @@ while True:
         elif FAULT == "short table" and board.fullmove_number > 128:
             sys.exit(1)
         answer = {"illegal": "a1a1", "no move": "0000"}.get(FAULT) if 5 < moves else None
+        if FAULT == "lost" and board.fullmove_number > 128:
+            answer = "a1a1"
         print("bestmove", answer or random.choice(list(board.legal_moves)))
     elif words[0] == "quit" and FAULT != "no quit":
         break
@@ -60,33 +74,196 @@ while True:
 '''
 FAULTS = {
     "none": None,
+    "accent": None,
     "no version": "No version number in its name",
     "small hash": "Hash cannot be set to 256 MB",
     "book": "`OwnBook` is on by default",
+    "instant": "Does it read the clock?",
     "crash": "it stopped running",
     "late": "lost on time",
     "hang": "no 'bestmove' within",
     "illegal": "illegal move a1a1",
     "no move": "illegal move 0000",
-    "short table": "After 150 moves in one game",
-    "no quit": "does not stop within 5 seconds",
+    "short table": "After 150 moves in one game: it stopped running",
+    "lost": "After 150 moves in one game: illegal move a1a1",
+    "no first move": "it stopped running",
+    "no quit": "does not stop within",
     "child": "keep running after `quit`",
 }
 
 
+@pytest.fixture
+def toy(tmp_path):
+    """The command for a toy engine with a fault."""
+
+    def make(fault="none"):
+        script = tmp_path / "toy-1.2.py"
+        script.write_text(ENGINE % fault, encoding="utf-8")
+        return [sys.executable, str(script)]
+
+    return make
+
+
+@pytest.fixture
+def quick(monkeypatch, tmp_path):
+    """Short clocks and little patience."""
+    monkeypatch.setattr(engine_ready, "CLOCKS", [("repeating", 3.0, 20, 0.0), ("increment", 2.0, 0, 0.05)])
+    monkeypatch.setattr(engine_ready, "MOST_MOVES", 45)
+    monkeypatch.setattr(engine_ready, "OVERTIME", 1)
+    monkeypatch.setattr(engine_ready, "PATIENCE", 1)
+    monkeypatch.chdir(tmp_path)  # main() changes the folder; this puts it back
+
+
+# --- The whole check
+
+
+def remarks(text):
+    found = [line for line in text.splitlines() if line.startswith((FIX, LOOK))]
+    return [line for line in found if "of its time unused" not in line]  # the toy moves at once
+
+
 @pytest.mark.parametrize("fault", FAULTS)
-def test_finds_the_fault_and_nothing_else(fault, tmp_path):
-    toy = tmp_path / "toy-1.2.py"
-    toy.write_text(ENGINE % fault)
-    command = [sys.executable, HERE / "engine_ready.py", "--games", "1", "--request", tmp_path / "request.txt"]
-    done = subprocess.run([*command, sys.executable, toy], capture_output=True, text=True, timeout=120)
-    found = [line for line in done.stdout.splitlines() if line.startswith((engine_ready.FIX, engine_ready.LOOK))]
-    found = [line for line in found if "of its time unused" not in line]  # it moves at once
+def test_finds_the_fault_and_nothing_else(fault, toy, quick, tmp_path, capsys):
+    code = engine_ready.main(["--games", "1", "--request", "request.txt", *toy(fault)])
+    shown = capsys.readouterr().out
+    found = remarks(shown)
     if FAULTS[fault] is None:
-        assert not found and done.returncode == 0
-        assert "Toy 1.2" in (tmp_path / "request.txt").read_text()
+        assert not found, shown
     else:
-        assert found and all(FAULTS[fault] in line for line in found), done.stdout + done.stderr
+        kind = LOOK if fault in ("book", "instant") else FIX
+        assert found and all(line.startswith(kind) and FAULTS[fault] in line for line in found), shown
+    assert code == int(any(line.startswith(FIX) for line in found))
+    assert "Estimated strength" in (tmp_path / "request.txt").read_text(encoding="utf-8")
+
+
+def test_from_the_command_line_with_the_real_clocks(toy, tmp_path):
+    command = [sys.executable, HERE / "engine_ready.py", "--games", "1", "--request", tmp_path / "request.txt"]
+    done = subprocess.run([*command, *toy()], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and not remarks(done.stdout), done.stdout + done.stderr
+    written = (tmp_path / "request.txt").read_text(encoding="utf-8")
+    assert "Toy 1.2 (request for testing)" in written and "2 of 2 short games" in written
+
+
+def test_a_name_the_screen_cannot_show(toy, tmp_path):
+    command = [sys.executable, HERE / "engine_ready.py", "--games", "0", "--request", tmp_path / "request.txt"]
+    ascii_only = {**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}
+    done = subprocess.run([*command, *toy("accent")], capture_output=True, text=True, timeout=60, env=ascii_only)
+    assert done.returncode == 0, done.stderr
+    assert "\u0160ah 1.2" in (tmp_path / "request.txt").read_text(encoding="utf-8")
+
+
+def test_no_engine_given(capsys):
+    with pytest.raises(SystemExit):
+        engine_ready.main([])
+    assert "which engine?" in capsys.readouterr().err
+
+
+def test_engine_that_does_not_exist(quick, tmp_path, capsys):
+    (tmp_path / "bad.exe").write_bytes(b"not a program")
+    assert engine_ready.main(["--windows", "bad.exe", "no-such-engine"]) == 1
+    shown = capsys.readouterr().out
+    assert f"{FIX} It does not start: " in shown and f"{FIX} bad.exe: not a Windows program" in shown
+
+
+def test_engine_that_never_answers_is_stopped(toy, quick, monkeypatch, capsys):
+    started = []
+
+    class Watched(engine_ready.Engine):
+        def __init__(self, command):
+            super().__init__(command)
+            started.append(self.process)
+
+    monkeypatch.setattr(engine_ready, "Engine", Watched)
+    monkeypatch.setattr(engine_ready, "START", 1)
+    assert engine_ready.main(toy("silent")) == 1
+    assert "It does not start: no 'uciok' within 1 seconds" in capsys.readouterr().out
+    assert len(started) == 1 and started[0].poll() is not None
+
+
+def test_it_sets_the_hash(toy, quick, monkeypatch, capsys):
+    sent = []
+
+    class Watched(engine_ready.Engine):
+        def send(self, line):
+            sent.append(line)
+            super().send(line)
+
+    monkeypatch.setattr(engine_ready, "Engine", Watched)
+    engine_ready.main(["--games", "0", *toy()])
+    assert [line for line in sent if line.startswith("setoption")] == [
+        "setoption name Hash value 256",
+        "setoption name Hash value 64",
+    ]
+
+
+def test_output_that_is_not_a_screen(quick):
+    with contextlib.redirect_stdout(io.StringIO()) as shown:
+        assert engine_ready.main(["no-such-engine"]) == 1
+    assert "It does not start" in shown.getvalue()
+
+
+# --- Talking to the engine
+
+
+def test_engine_answers_and_ends(toy):
+    engine = engine_ready.Engine(toy())
+    seen = engine.start({"Hash": "64"})
+    assert "id name Toy 1.2" in seen and seen[-1] == "uciok"
+    assert engine.quit() and engine.process.returncode == 0
+
+
+def test_silence_and_a_dead_engine(toy):
+    engine = engine_ready.Engine(toy())
+    engine.start({})
+    with pytest.raises(engine_ready.Problem, match="no 'bestmove' within 0 seconds"):
+        engine.wait("bestmove", 0.1)
+    engine.process.kill()
+    engine.process.wait()
+    with pytest.raises(engine_ready.Problem, match="it stopped running"):
+        engine.wait("bestmove", 5)
+    with pytest.raises(engine_ready.Problem, match="it stopped running"):
+        for _ in range(3):
+            engine.send("isready")
+    assert engine.quit()
+
+
+def test_an_engine_that_will_not_stop_is_stopped(toy):
+    engine = engine_ready.Engine(toy("no quit"))
+    engine.start({})
+    assert not engine.quit(0.5)
+    assert engine.process.poll() is not None
+
+
+def test_running_and_family():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        time.sleep(0.5)
+        assert child.pid in {process for process, _ in engine_ready.running()}
+        assert {os.getpid(), child.pid} <= engine_ready.family(os.getpid())
+        assert os.getpid() not in engine_ready.family(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+    assert child.pid not in {process for process, _ in engine_ready.running()}
+
+
+@pytest.mark.parametrize("system, program", [("nt", "powershell"), ("posix", "ps")])
+def test_how_it_asks_for_the_processes(system, program, monkeypatch):
+    asked = []
+
+    def run(command, **_):
+        asked.append(command[0])
+        return subprocess.CompletedProcess(command, 0, stdout="  1 0\n 20 1\n\nnot a process\n300 20\n")
+
+    monkeypatch.setattr(engine_ready.subprocess, "run", run)
+    monkeypatch.setattr(engine_ready.os, "name", system)
+    processes, all_of_20 = engine_ready.running(), engine_ready.family(20)
+    monkeypatch.undo()
+    assert processes == [(1, 0), (20, 1), (300, 20)] and all_of_20 == {20, 300}
+    assert asked == [program, program]
+
+
+# --- What it says about itself
 
 
 @pytest.mark.parametrize(
@@ -99,15 +276,94 @@ def test_finds_the_fault_and_nothing_else(fault, tmp_path):
         ("toy_v3_avx512", "3"),
         ("toy-x86-64-v3", None),
         ("NGN 0.2.0-rc.1", "0.2.0-rc.1"),
+        ("Toy", None),
     ],
 )
 def test_version(name, version):
     assert engine_ready.version_in(name) == version
 
 
-def windows_program(*dlls):
-    """The smallest file with an import table."""
-    start, table = 0x200, 20 * (len(dlls) + 1)
+@pytest.mark.parametrize(
+    "name, file, expected",
+    [
+        ("Toy 1.2", "toy-1.2.exe", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
+        ("Toy 1.2", "toy12.exe", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
+        ("Toy 1.2", "toy.exe", [(GOOD, "name and version"), (LOOK, "No version number in the file name")]),
+        ("Toy 1.1", "toy-1.2.exe", [(GOOD, "name and version"), (FIX, "file name says 1.2, the engine says 1.1")]),
+        ("Toy", "toy-1.2.exe", [(FIX, "No version number in its name"), (GOOD, "file name has the version")]),
+        ("Toy 1.2", None, [(GOOD, "name and version")]),
+        (None, "toy-1.2.exe", [(FIX, "does not say its name")]),
+    ],
+)
+def test_identity(name, file, expected):
+    seen = ["Toy by Tester", *([f"id name {name}"] if name else []), "uciok"]
+    notes = engine_ready.check_identity(seen, Path(file) if file else None)
+    assert [kind for kind, _ in notes] == [kind for kind, _ in expected]
+    assert all(part in text for (_, text), (_, part) in zip(notes, expected))
+
+
+HASH = "option name Hash type spin default 16 min 1 max 1024"
+
+
+def test_read_options():
+    seen = [
+        "id name Toy",
+        HASH,
+        "option name Skill Level type spin default 20 min 0 max 20",
+        "option name Clear Hash type button",
+        "option name Style type combo default Normal var Solid var Normal",
+        "option name File type string default <empty>",
+        "option broken",
+    ]
+    options = engine_ready.read_options(seen)
+    assert options["Hash"] == {"type": "spin", "default": "16", "min": "1", "max": "1024"}
+    assert options["Skill Level"]["default"] == "20" and options["Clear Hash"] == {"type": "button"}
+    assert options["Style"]["default"] == "Normal" and options["File"]["default"] == "<empty>"
+    assert len(options) == 5
+
+
+@pytest.mark.parametrize(
+    "lines, kind, part",
+    [
+        ([], LOOK, "No `Hash` option"),
+        ([HASH], GOOD, "Hash can be set to 256 MB (default 16)"),
+        (["option name hash type spin default 16 min 1 max 256"], GOOD, "Hash can be set"),
+        (["option name Hash type spin default 16 min 1 max 255"], FIX, "only from 1 to 255"),
+        (["option name Hash type spin default 512 min 512 max 1024"], FIX, "only from 512 to 1024"),
+        (["option name Hash type spin default 256 min 256 max 1024"], GOOD, "Hash can be set"),
+        (["option name Hash type string default big"], FIX, "Hash cannot be set to 256 MB"),
+        ([HASH, "option name Threads type spin default 4 min 1 max 8"], LOOK, "more than one thread"),
+        ([HASH, "option name OwnBook type check default true"], LOOK, "`OwnBook` is on"),
+        ([HASH, "option name Learning type check default true"], LOOK, "`Learning` is on"),
+        ([HASH, "option name UCI_LimitStrength type check default true"], FIX, "a weaker engine"),
+        ([HASH, *(f"option name P{i} type spin default 1 min 0 max 9" for i in range(25))], LOOK, "26 options"),
+    ],
+)
+def test_options(lines, kind, part):
+    notes = engine_ready.check_options(engine_ready.read_options(lines))
+    assert any(k == kind and part in text for k, text in notes), notes
+    assert sum(k != GOOD for k, _ in notes) == (kind != GOOD)
+
+
+def test_options_without_a_remark():
+    lines = [
+        HASH,
+        "option name Threads type spin default 1 min 1 max 8",
+        "option name Threads2 type spin default auto",
+        "option name OwnBook type check default false",
+        "option name Ponder type check default true",
+        "option name UCI_LimitStrength type check default false",
+        *(f"option name P{i} type spin default 1 min 0 max 9" for i in range(19)),
+    ]
+    assert [kind for kind, _ in engine_ready.check_options(engine_ready.read_options(lines))] == [GOOD]
+
+
+# --- The Windows program
+
+
+def windows_program(*dlls, wide=True, sections=1):
+    """The smallest file with an import table, which is in the last section."""
+    start, table, optional = 0x200, 20 * (len(dlls) + 1), 240 if wide else 224
     names, places = b"", []
     for dll in dlls:
         places.append(0x1000 + table + len(names))
@@ -115,24 +371,49 @@ def windows_program(*dlls):
     data = bytearray(start)
     data[:2], data[0x3C:0x40] = b"MZ", struct.pack("<I", 0x80)
     data[0x80:0x84] = b"PE\0\0"
-    struct.pack_into("<H", data, 0x86, 1)
-    struct.pack_into("<H", data, 0x94, 240)
-    struct.pack_into("<H", data, 0x98, 0x20B)
-    struct.pack_into("<I", data, 0x98 + 120, 0x1000)
-    struct.pack_into("<IIII", data, 0x98 + 240 + 8, 0x1000, 0x1000, 0x1000, start)
+    struct.pack_into("<H", data, 0x86, sections)
+    struct.pack_into("<H", data, 0x94, optional)
+    struct.pack_into("<H", data, 0x98, 0x20B if wide else 0x10B)
+    struct.pack_into("<I", data, 0x98 + (120 if wide else 104), 0x1000 if dlls else 0)
+    for i in range(sections):  # the ones before are somewhere else
+        address = 0x1000 if i == sections - 1 else 0x5000 + 0x1000 * i
+        struct.pack_into("<IIII", data, 0x98 + optional + 40 * i + 8, 0x1000, address, 0x1000, start)
     entries = b"".join(struct.pack("<IIIII", 0, 0, 0, place, 0) for place in places) + bytes(20)
     return bytes(data) + entries + names
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_needed_dlls(wide):
+    assert engine_ready.needed_dlls(windows_program("KERNEL32.dll", "gc.dll", wide=wide)) == ["KERNEL32.dll", "gc.dll"]
+    assert engine_ready.needed_dlls(windows_program("gc.dll", wide=wide, sections=2)) == ["gc.dll"]
+    assert engine_ready.needed_dlls(windows_program(wide=wide)) == []
 
 
 def test_missing_dlls(tmp_path):
     exe = tmp_path / "toy.exe"
     exe.write_bytes(windows_program("KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll"))
-    assert engine_ready.check_windows(exe)[0][0] == engine_ready.GOOD
+    assert engine_ready.check_windows(exe) == [(GOOD, "toy.exe needs no extra DLLs.")]
     exe.write_bytes(windows_program("KERNEL32.dll", "libstdc++-6.dll", "VCRUNTIME140.dll"))
     kind, text = engine_ready.check_windows(exe)[0]
-    assert kind == engine_ready.FIX and "libstdc++-6.dll, VCRUNTIME140.dll" in text
+    assert kind == FIX and "libstdc++-6.dll, VCRUNTIME140.dll" in text
     (tmp_path / "libstdc++-6.dll").touch()
     assert "libstdc++" not in engine_ready.check_windows(exe)[0][1]
+
+
+@pytest.mark.parametrize("wrong", ["empty", "text", "cut", "table"])
+def test_damaged_windows_programs(wrong, tmp_path):
+    good = windows_program("KERNEL32.dll")
+    table = good[:0x110] + struct.pack("<I", 0x9000) + good[0x114:]
+    exe = tmp_path / "toy.exe"
+    exe.write_bytes({"empty": b"", "text": b"hello " * 50, "cut": good[:0x90], "table": table}[wrong])
+    assert engine_ready.check_windows(exe)[0][0] == FIX
+
+
+def test_missing_windows_program(tmp_path):
+    assert engine_ready.check_windows(tmp_path / "none.exe")[0][0] == FIX
+
+
+# --- Games
 
 
 def test_long_game_could_really_be_played():
@@ -141,3 +422,157 @@ def test_long_game_could_really_be_played():
         assert not board.is_game_over(claim_draw=True)
         board.push_uci(move)
     assert board.fullmove_number > engine_ready.LONG_GAME and not board.is_game_over(claim_draw=True)
+
+
+def test_openings_are_legal():
+    for opening in engine_ready.OPENINGS:
+        board = chess.Board()
+        for move in opening.split():
+            board.push_uci(move)
+
+
+class Script:
+    """Stands in for an engine: plays given moves and says how long each one took."""
+
+    moves, takes = [], 0.0
+
+    def __init__(self, command):
+        self.sent, self.ended = [], False
+        type(self).all.append(self)
+
+    def start(self, options):
+        return []
+
+    def send(self, line):
+        self.sent.append(line)
+
+    def wait(self, word, seconds):
+        if word != "bestmove":
+            return time.perf_counter(), [word]
+        played = len(next(line for line in reversed(self.sent) if line.startswith("position")).split()) - 3
+        return time.perf_counter() + self.takes, ["info depth 1", f"bestmove {self.moves[played]}"]
+
+    def quit(self):
+        self.ended = True
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    def play(clock, moves, takes=0.0, opening="f2f3"):
+        monkeypatch.setattr(Script, "all", [], raising=False)
+        monkeypatch.setattr(Script, "moves", moves)
+        monkeypatch.setattr(Script, "takes", takes)
+        monkeypatch.setattr(engine_ready, "Engine", Script)
+        game = engine_ready.play(["toy"], {}, clock, opening)
+        assert len(Script.all) == 2 and all(engine.ended for engine in Script.all)
+        white, black = ([line for line in engine.sent if line.startswith("go")] for engine in Script.all)
+        return game, white, black
+
+    return play
+
+
+def test_a_game_to_mate(scripted):
+    game, _, _ = scripted(("c", 10.0, 0, 0.1), ["f2f3", "e7e5", "g2g4", "d8h4"])
+    assert game["problem"] is None and game["moves"] == 4 and game["unused"] == []
+
+
+LONG = engine_ready.long_game()
+
+
+def clocks(line):
+    words = line.split()
+    return [int(words[words.index(word) + 1]) / 1000 for word in ("wtime", "btime")]
+
+
+def test_the_clock_with_an_increment(scripted):
+    _, white, black = scripted(("c", 10.0, 0, 0.1), LONG, takes=1.0, opening=LONG[0])
+    assert clocks(black[0]) == pytest.approx([10.0, 10.0], abs=0.05)
+    assert clocks(white[0]) == pytest.approx([10.0, 9.1], abs=0.05)
+    assert clocks(black[1]) == pytest.approx([9.1, 9.1], abs=0.05)
+    assert all(line.endswith("winc 100 binc 100") and "movestogo" not in line for line in white + black)
+
+
+def test_the_clock_that_is_refilled(scripted, monkeypatch):
+    monkeypatch.setattr(engine_ready, "MOST_MOVES", 7)
+    game, white, black = scripted(("c", 10.0, 3, 0.0), LONG, takes=2.0, opening=LONG[0])
+    assert [int(line.split()[-1]) for line in black[:4]] == [3, 2, 1, 3]
+    assert all("inc" not in line for line in white + black)
+    assert clocks(black[3])[1] == pytest.approx(14.0, abs=0.1)
+    assert game["unused"] == pytest.approx([0.4] * 4, abs=0.05)  # twice for each side
+
+
+def test_a_loss_on_time(scripted):
+    game, _, _ = scripted(("c", 2.0, 0, 0.0), LONG, takes=1.5, opening=LONG[0])
+    assert re.fullmatch(r"lost on time, (9\d\d|10\d\d) ms too late at move 2", game["problem"]), game
+
+
+@pytest.mark.parametrize("too_late, lost", [(-0.05, False), (0.05, False), (0.2, True)])
+def test_what_it_forgives_the_clock(too_late, lost, scripted, monkeypatch):
+    monkeypatch.setattr(engine_ready, "GRACE", 0.1)
+    monkeypatch.setattr(engine_ready, "MOST_MOVES", 1)
+    game, _, _ = scripted(("c", 2.0, 0, 0.0), LONG, takes=2.0 + too_late, opening=LONG[0])
+    assert bool(game["problem"]) == lost
+
+
+def test_an_illegal_move_and_no_move(scripted):
+    for answer in ("e7e4", "0000", "a1a1", "(none)", "e2e9"):
+        game, _, _ = scripted(("c", 2.0, 0, 0.0), ["f2f3", answer])
+        assert game["problem"].startswith(f"illegal move {answer} in ")
+
+
+def test_unused_time_with_an_increment(scripted, monkeypatch):
+    monkeypatch.setattr(engine_ready, "MOST_MOVES", 30)
+    game, _, _ = scripted(("c", 10.0, 0, 0.1), LONG, takes=0.2, opening=LONG[0])
+    assert game["problem"] is None and game["moves"] == 61
+    assert game["unused"] == pytest.approx([7 / 13, 7 / 13], abs=0.02)
+
+
+def games(problems=(), unused=()):
+    names = [clock[0] for clock in engine_ready.CLOCKS]
+    return [{"clock": name, "problem": p, "moves": 9, "unused": list(unused)} for name in names for p in problems]
+
+
+def test_check_games():
+    assert [kind for kind, _ in engine_ready.check_games(games([None, None], [0.6]))] == [GOOD, GOOD]
+    notes = engine_ready.check_games(games([None, "lost on time", "it stopped running"]))
+    assert all(kind == FIX and "2 of 3 games failed. First: lost on time." in text for kind, text in notes)
+    only_the_first = [*games([None])[1:], *games(["late"])[:1]]
+    assert [kind for kind, _ in engine_ready.check_games(only_the_first)] == [FIX, GOOD]
+    notes = engine_ready.check_games(games([None], [0.7, 0.9]))
+    assert [kind for kind, _ in notes] == [GOOD, LOOK] * 2 and "leaves 80% of its time" in notes[1][1]
+
+
+# --- The request
+
+
+def test_request():
+    seen = ["id name Toy 1.2", "id author Ada L", "id name"]
+    options = engine_ready.read_options([HASH, "option name Threads type spin default 1", "option name OwnBook type check"])
+    text = engine_ready.request(seen, options, [(FIX, "x"), (LOOK, "y"), (LOOK, "z")], games([None, "late"]))
+    for part in ("New engine: Toy 1.2 (request", "Ada L, [your country]", "Hash can be set, threads: one or more"):
+        assert part in text
+    assert "own book: option OwnBook" in text and "2 of 4 short games" in text and text.endswith("1 open point.\n")
+
+
+def test_request_of_an_engine_that_says_little():
+    text = engine_ready.request(["uciok"], {}, [], [])
+    assert "[name and version]" in text and "[your name]" in text and "0 open points" in text
+    assert "Hash cannot be set, threads: one, own book: none" in text
+
+
+@pytest.mark.parametrize(
+    "command, looked_at",
+    [
+        (["toy-1.2.exe", "net.bin"], "toy-1.2.exe"),
+        (["java", "-jar", "toy-1.2.jar"], "toy-1.2.jar"),
+        (["no-such-engine"], None),
+    ],
+)
+def test_which_file_is_the_engine(command, looked_at, tmp_path, monkeypatch):
+    for name in ("toy-1.2.exe", "toy-1.2.jar", "net.bin"):
+        (tmp_path / name).touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(engine_ready.shutil, "which", lambda name: None)
+    full, file = engine_ready.find_engine(command)
+    assert (file.name if file else None) == looked_at
+    assert file is None or (file.is_absolute() and str(file) in full)

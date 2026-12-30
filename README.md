@@ -36,5 +36,11 @@ Read first how the list wants to be asked, for CCRL:
 This is not an official CCRL tool.
 
 `test_engine_ready.py` puts each fault into a small engine on purpose and checks that it is
-found. The code was written by an AI (Claude) under a person's direction. MIT licence: take it,
+found. It also tests every part by itself. GitHub runs it on Windows, Linux and macOS after each
+change, and the run fails if the tests cover less than 98% of the script:
+
+    pip install pytest pytest-cov
+    python -m pytest --cov=engine_ready --cov-branch --cov-report=term-missing
+
+The code was written by an AI (Claude) under a person's direction. MIT licence: take it,
 change it, rename it.

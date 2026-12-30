@@ -21,6 +21,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -428,6 +429,53 @@ def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[s
     return [(GOOD, f"It still plays after {LONG_GAME} moves in one game.")]
 
 
+def other_settings(options: dict[str, dict], settings: dict[str, str]) -> tuple[str | None, list[str]]:
+    """What can be tried besides the settings: the option for threads, and those that name a network file."""
+    threads, networks = None, []
+    for name, option in options.items():
+        if name in settings:
+            continue
+        if name.lower() == "threads" and number(option.get("max"), 1) > 1:
+            threads = name
+        elif option["type"] == "string" and re.search(r"(?i)eval.?file|net|nnue|weight", name):
+            if os.path.isfile(option.get("default", "")):
+                networks.append(name)
+    return threads, networks
+
+
+def check_settings(command: list[str], options: dict[str, dict], settings: dict[str, str]) -> list[tuple[str, str]]:
+    """Whether it still plays with two threads, and with its network in a folder with a space in the name."""
+    threads, networks = other_settings(options, settings)
+    tries = [("2 threads", {threads: "2"})] if threads else []
+    notes, folders, copies = [], [], {}
+    files = [Path(options[name]["default"]) for name in networks]
+    moved = f"its network{'s' * (len(files) > 1)} {', '.join(file.name for file in files)} in another folder"
+    try:
+        for name, file in zip(networks, files):
+            folders.append(tempfile.mkdtemp(prefix="engine ready "))
+            copies[name] = str(Path(folders[-1], file.name))
+            shutil.copyfile(file, copies[name])
+        tries += [(moved, copies)] if copies else []
+    except OSError as error:
+        notes.append((LOOK, f"{moved[0].upper()}{moved[1:]} was not tried: {error}."))
+    board = chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+    for what, extra in tries:
+        engine = Engine(command)
+        try:
+            engine.start({**settings, **extra})
+            engine.send("ucinewgame")
+            _, seen = think(engine, "startpos moves e2e4", "go wtime 5000 btime 5000 winc 100 binc 100", 5 + OVERTIME)
+            fault = fault_in(answer_in(seen), board)
+        except Problem as problem:
+            fault = str(problem)
+        finally:
+            engine.quit()
+        notes.append((FIX, f"With {what}: {fault}.") if fault else (GOOD, f"It plays with {what}."))
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
+    return notes
+
+
 def check_positions(command: list[str], options: dict[str, str]) -> list[tuple[str, str]]:
     engine, faults, tried = Engine(command), [], 0
     try:
@@ -520,7 +568,7 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
 # --- The request
 
 
-def request(seen: list[str], options: dict[str, dict], notes: list[tuple[str, str]], games: list[dict]) -> str:
+def request(seen: list[str], options: dict[str, dict], notes: list, games: list[dict], chosen: tuple = ()) -> str:
     said = {line.split()[1]: line.split(" ", 2)[2] for line in seen if line.startswith("id ") and line.count(" ") > 1}
     names = {name.lower() for name in options}
     open_points = sum(kind == FIX for kind, _ in notes)
@@ -542,7 +590,7 @@ def request(seen: list[str], options: dict[str, dict], notes: list[tuple[str, st
 - Settings: Hash {'can be set' if 'hash' in names else 'cannot be set'}, threads: {threads}, own book: {'option ' + ', '.join(book) if book else 'none'}
 
 Checked with engine_ready.py: {played} of {len(games)} short games against itself without a problem, \
-{open_points} open point{'' if open_points == 1 else 's'}.
+{open_points} open point{'' if open_points == 1 else 's'}{f" (with {', '.join(chosen)} set)" if chosen else ''}.
 """
 
 
@@ -559,16 +607,22 @@ def main(given: list[str] | None = None) -> int:
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="engine", help="the engine, with its arguments")
     parser.add_argument("--games", type=int, default=4, help="games for each of the two clocks (default 4)")
     parser.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="games at a time")
+    parser.add_argument("--option", action="append", default=[], metavar="NAME=VALUE", help="set this in every check")
     parser.add_argument("--windows", type=Path, action="append", default=[], help="also look at this Windows .exe")
     parser.add_argument("--request", type=Path, default=Path("request.txt"), help="where to write the request")
     args = parser.parse_args(given)
     if not args.command:
         parser.error("which engine?")
+    given_options = [option.partition("=") for option in args.option]
+    for name, equals, value in given_options:
+        if not name or not equals:
+            parser.error(f"write NAME=VALUE, not {name}{equals}{value}")
     command, file = find_engine(args.command)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # not every screen can show every name
 
     args.request, args.windows = args.request.absolute(), [exe.absolute() for exe in args.windows]
+    here = os.getcwd()
     if file:
         os.chdir(file.parent)  # where a chess program would start it
 
@@ -588,11 +642,18 @@ def main(given: list[str] | None = None) -> int:
     engine.quit()
     options = read_options(seen)
     notes += check_identity(seen, file) + check_declarations(seen) + check_options(options)
-    size = next((name for name in options if name.lower() == "hash"), None)
-    settings = {size: "64"} if size else {}
-    notes += check_life(command, {size: "256"} if size else {})
+    names, chosen = {name.lower(): name for name in options}, {}
+    for given_name, _, value in given_options:
+        name = names.get(given_name.lower()) or parser.error(f"the engine has no option {given_name}")
+        if value and options[name]["type"] == "string" and os.path.exists(os.path.join(here, value)):
+            value = os.path.abspath(os.path.join(here, value))
+        chosen[name] = value
+    size = names.get("hash")
+    settings = {**({size: "64"} if size else {}), **chosen}
+    notes += check_life(command, {**({size: "256"} if size else {}), **chosen})
     notes += check_long_game(command, settings)
     notes += check_positions(command, settings)
+    notes += check_settings(command, options, settings)
     print(f"Playing {2 * args.games} short games, {args.jobs} at a time ...", file=sys.stderr)
     todo = [(clock, OPENINGS[(i + 4 * j) % len(OPENINGS)]) for j, clock in enumerate(CLOCKS) for i in range(args.games)]
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -602,7 +663,7 @@ def main(given: list[str] | None = None) -> int:
     order = {FIX: 0, LOOK: 1, GOOD: 2}
     for kind, text in sorted(notes, key=lambda note: order[note[0]]):
         print(kind, text)
-    args.request.write_text(request(seen, options, notes, games), encoding="utf-8")
+    args.request.write_text(request(seen, options, notes, games, tuple(chosen)), encoding="utf-8")
     print(f"\nThe request is in {args.request}. Fill in the [brackets].")
     return int(any(kind == FIX for kind, _ in notes))
 

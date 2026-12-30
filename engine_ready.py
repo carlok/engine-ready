@@ -147,7 +147,8 @@ def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
     else:
         notes.append((FIX, f"No version number in its name: `id name {name}`. Testers cannot tell versions apart."))
     if file:
-        in_file = version_in(file.stem)
+        ending = re.fullmatch(r"\.[A-Za-z]{2,4}", file.suffix)  # in toy-1.2-linux, ".2-linux" is none
+        in_file = version_in(file.stem if ending else file.name)
         if not in_file:
             notes.append((LOOK, f"No version number in the file name {file.name}. Testers keep many versions."))
         elif version and re.sub(r"\W", "", in_file) != re.sub(r"\W", "", version):

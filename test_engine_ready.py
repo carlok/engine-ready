@@ -291,6 +291,9 @@ def test_version(name, version):
     "name, file, expected",
     [
         ("Toy 1.2", "toy-1.2.exe", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
+        ("Toy 1.2.0", "toy-1.2.0-linux", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
+        ("Toy 1.2", "toy-1.2", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
+        ("Toy 1.2", "toy-1.2.jar", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
         ("Toy 1.2", "toy12.exe", [(GOOD, "name and version"), (GOOD, "file name has the version")]),
         ("Toy 1.2", "toy.exe", [(GOOD, "name and version"), (LOOK, "No version number in the file name")]),
         ("Toy 1.1", "toy-1.2.exe", [(GOOD, "name and version"), (FIX, "file name says 1.2, the engine says 1.1")]),

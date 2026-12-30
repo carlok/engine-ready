@@ -98,6 +98,10 @@ while True:
             legal = [move for move in legal if board.is_castling(move)] or legal
         if not answer and legal:
             answer = str(legal[0] if given else random.choice(legal))
+        if answer in map(str, legal) and FAULT != "no lines":
+            other = str(legal[0] if str(legal[0]) != answer else legal[-1])
+            line = {"illegal line": answer + " a1a1", "other line": other}.get(FAULT, answer)
+            print("info depth 1 score", "mate 1" if FAULT == "false mate" else "cp 10", "pv", line)
         if FAULT == "capital" and len(answer) == 5:
             answer = answer[:4] + answer[4].upper()
         print("bestmove", answer or "0000")
@@ -118,6 +122,10 @@ FAULTS = {
     "one of two threads": "With 2 threads: it stopped running",
     "network beside it": "With its network toy.nnue in another folder: it stopped running",
     "network without a space": "With its network toy.nnue in another folder: it stopped running",
+    "no lines": None,
+    "illegal line": "Its expected line has an illegal move",
+    "other line": "Its last line does not start with the move it plays",
+    "false mate": "It announces a mate that is none",
     "no fen": "of 12 positions given as FEN failed: castling is not allowed. First: it stopped running",
     "no en passant": "2 of 12 positions given as FEN failed: only en passant is legal. First: illegal move 0000",
     "always white": "of 12 positions given as FEN failed",
@@ -176,7 +184,7 @@ def test_finds_the_fault_and_nothing_else(fault, toy, quick, tmp_path, capsys):
     if FAULTS[fault] is None:
         assert not found, shown
     else:
-        kind = LOOK if fault in ("book", "instant") else FIX
+        kind = LOOK if fault in ("book", "instant", "illegal line", "other line", "false mate") else FIX
         assert found and all(line.startswith(kind) and FAULTS[fault] in line for line in found), shown
     assert code == int(any(line.startswith(FIX) for line in found))
     assert "Estimated strength" in (tmp_path / "request.txt").read_text(encoding="utf-8")
@@ -844,6 +852,98 @@ def test_check_games():
     assert [kind for kind, _ in engine_ready.check_games(only_the_first)] == [FIX, GOOD]
     notes = engine_ready.check_games(games([None], [0.7, 0.9]))
     assert [kind for kind, _ in notes] == [GOOD, LOOK] * 2 and "leaves 80% of its time" in notes[1][1]
+
+
+# --- The lines it shows
+
+
+@pytest.mark.parametrize(
+    "line, moves, mate, bound, first",
+    [
+        ("info depth 9 score cp 12 nodes 5 pv e2e4 e7e5", ["e2e4", "e7e5"], None, False, True),
+        ("info depth 9 multipv 1 score mate 3 pv e2e4", ["e2e4"], 3, False, True),
+        ("info depth 9 multipv 2 score mate -3 pv e2e4", ["e2e4"], -3, False, False),
+        ("info depth 9 score cp 5 lowerbound pv e2e4", ["e2e4"], None, True, True),
+        ("info depth 9 score mate 1 upperbound pv e2e4", ["e2e4"], 1, True, True),
+        ("info pv e2e4 e7e5 score mate 2 depth 9", ["e2e4", "e7e5"], 2, False, True),
+        ("info depth 9 pv a7a8Q a1a1q x string e2e4", ["a7a8Q", "a1a1q"], None, False, True),
+        ("info score mate pv e2e4", ["e2e4"], None, False, True),
+        ("info depth 9 score cp 12", [], None, False, True),
+        ("info depth 9 score cp 12 pv", [], None, False, True),
+        ("info string the pv e2e4 is a mate 3", [], None, False, True),
+        ("pv e2e4", [], None, False, True),
+        ("", [], None, False, True),
+    ],
+)
+def test_read_line(line, moves, mate, bound, first):
+    assert engine_ready.read_line(line) == (moves, mate, bound, first)
+
+
+START = chess.STARTING_FEN
+MATE = "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"  # a1a8
+CASTLE = "8/8/8/8/8/8/7k/R3K3 w Q - 0 1"
+
+
+@pytest.mark.parametrize(
+    "fen, lines, move, faults",
+    [
+        (START, ["pv e2e4 e7e5"], "e2e4", []),
+        (START, [], "e2e4", []),
+        (START, ["score cp 1"], "e2e4", []),
+        # illegal moves in a line
+        (START, ["pv e2e4 e2e4"], "e2e4", ["illegal"]),
+        (START, ["pv e2e5", "pv e2e4"], "e2e4", ["illegal"]),
+        (START, ["pv e2e4 e7e4", "pv e2e4 a7a4", "pv e2e4"], "e2e4", ["illegal"]),
+        (START, ["multipv 2 pv d2d5", "multipv 1 pv e2e4"], "e2e4", ["illegal"]),
+        (START, ["score cp 5 upperbound pv e2e5", "pv e2e4"], "e2e4", ["illegal"]),
+        (MATE, ["score mate 1 pv a1a8 g8h8"], "a1a8", ["illegal"]),
+        (CASTLE, ["pv e1c1"], "e1c1", []),
+        (CASTLE, ["pv e1a1"], "e1c1", ["illegal", "other"]),
+        ("8/P7/8/8/8/8/7k/K7 w - - 0 1", ["pv a7a8Q"], "a7a8q", []),
+        # another move than the one it plays
+        (START, ["pv d2d4"], "e2e4", ["other"]),
+        (START, ["pv d2d4", "pv e2e4"], "e2e4", []),
+        (START, ["pv e2e4", "multipv 2 pv d2d4", "score cp 1"], "e2e4", []),
+        (START, ["pv d2d4", "score cp 9 lowerbound pv e2e4"], "e2e4", []),
+        (START, ["pv e2e4", "score cp 9 lowerbound pv d2d4"], "e2e4", []),
+        # a mate that is none
+        (MATE, ["score mate 1 pv a1a8"], "a1a8", []),
+        (MATE, ["score mate 1 pv a1a7"], "a1a7", ["mate"]),
+        (MATE, ["score mate 1 pv a1a7 g8f8"], "a1a7", ["mate"]),
+        (MATE, ["score mate 2 pv a1a7"], "a1a7", []),
+        (MATE, ["score mate 1 upperbound pv a1a7"], "a1a7", []),
+        (MATE, ["score mate 0 pv a1a7"], "a1a7", []),
+        ("6k1/5ppp/8/8/8/8/r7/1r4K1 w - - 0 1", ["score mate -1 pv g1h1"], "g1h1", ["illegal"]),
+        ("k7/8/1K6/8/8/8/8/6R1 b - - 0 1", ["score mate -1 pv a8b8 g1g8"], "a8b8", []),
+        ("k7/8/1K6/8/8/8/8/6R1 b - - 0 1", ["score mate -1 pv a8b8 g1g7"], "a8b8", ["mate"]),
+    ],
+)
+def test_faults_in_lines(fen, lines, move, faults):
+    found = engine_ready.faults_in_lines(chess.Board(fen), [*(f"info {line}" for line in lines), f"bestmove {move}"])
+    assert list(found) == faults
+    assert all(example.startswith("`info ") and fen in example for example in found.values())
+
+
+def test_check_lines():
+    board = chess.Board()
+    good, silent = (board, ["info pv e2e4", "bestmove e2e4"]), (board, ["bestmove e2e4"])
+    illegal, other = (board, ["info pv e2e4 a1a1", "bestmove e2e4"]), (board, ["info pv d2d4", "bestmove e2e4"])
+    assert engine_ready.check_lines([]) == engine_ready.check_lines([{"said": [silent]}]) == []
+    assert engine_ready.check_lines([{"said": [good, silent]}]) == [(GOOD, "The lines it expects are legal and start with its move.")]
+    notes = engine_ready.check_lines([{"said": [good, illegal]}, {"said": [other, illegal]}])
+    assert [kind for kind, _ in notes] == [LOOK, LOOK]
+    assert notes[0][1].startswith("Its expected line has an illegal move (2 of 4 moves). First: `info pv e2e4 a1a1` in ")
+    assert notes[1][1].startswith("Its last line does not start with the move it plays (1 of 4 moves). First: `info pv d2d4`")
+
+
+def test_lines_are_kept_and_not_looked_at_during_a_game(scripted, monkeypatch):
+    def too_early(*_):
+        raise AssertionError("this takes time that another game's clock would lose")
+
+    monkeypatch.setattr(engine_ready, "faults_in_lines", too_early)
+    monkeypatch.setattr(engine_ready, "read_line", too_early)
+    game, _, _ = scripted(("c", 10.0, 0, 0.1), ["f2f3", "e7e5", "g2g4", "d8h4"])
+    assert [(board.ply(), seen[-1]) for board, seen in game["said"]] == [(1, "bestmove e7e5"), (2, "bestmove g2g4"), (3, "bestmove d8h4")]
 
 
 # --- The request

@@ -22,6 +22,7 @@ dynamic = ["version"]
 
 [project.urls]
 Homepage = "https://github.com/carlok/engine-ready"
+Changelog = "https://github.com/carlok/engine-ready/releases"
 Issues = "https://github.com/carlok/engine-ready/issues"
 
 [project.scripts]

@@ -170,8 +170,15 @@ def version_in(text: str) -> str | None:
     """The version number in a name, not the 64 of x86-64 or the 2 of AVX2."""
     text = re.sub(r"(?i)(x86|x|amd|arm|aarch|win|linux|bit|avx|sse|bmi|popcnt|v(?=[1-4]\b(?!\.)))[-_]?\d+", " ", text)
     text = re.sub(r"(?i)\b(32|64)[-_ ]?bits?\b", " ", text)
-    found = re.search(r"\d+(?:\.\d+)*(?:[-_.]?(?:alpha|beta|rc|dev)[-_.]?\d*)?", text, re.IGNORECASE)
-    return found.group() if found else None
+    more = r"(?:[-_.]?(?:alpha|beta|rc|dev)[-_.]?\d*)?"
+    for form in (  # the best first: with a dot, by itself, and at last the 12 of toy12, but not the 0 of Lc0
+        rf"(\d+(?:\.\d+)+{more})",
+        rf"(?<![a-z\d.])v?(\d+{more})(?![a-z\d])",
+        r"[a-z](?!0(?!\d))(\d+)",
+    ):
+        if found := re.search(form, text, re.IGNORECASE):
+            return found.group(1)
+    return None
 
 
 OPTION = re.compile(r"option\s+name\s+(.+?)\s+type\s+(\w+)\s*(.*)")
@@ -207,7 +214,11 @@ def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
         notes.append((FIX, f"No version number in its name: `id name {name}`. Testers cannot tell versions apart."))
     if file:
         ending = re.fullmatch(r"\.[A-Za-z]{2,4}", file.suffix)  # in toy-1.2-linux, ".2-linux" is none
-        in_file = version_in(file.stem if ending else file.name)
+        in_file = file.stem if ending else file.name
+        for word in name.split():  # the 4 of Rubi4 is no version if there is another one
+            if version and version not in word and re.fullmatch(r"[A-Za-z]*\d+[A-Za-z]+|[A-Za-z]+\d+", word):
+                in_file = re.sub(re.escape(word), "", in_file, flags=re.IGNORECASE)
+        in_file = version_in(in_file)
         if not in_file:
             notes.append((LOOK, f"No version number in the file name {file.name}. Testers keep many versions."))
         elif version and re.sub(r"\W", "", in_file) != re.sub(r"\W", "", version):

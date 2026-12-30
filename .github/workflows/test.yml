@@ -7,16 +7,35 @@ permissions:
 
 jobs:
   test:
+    name: ${{ matrix.system }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.system }}
     strategy:
       fail-fast: false
       matrix:
-        system: [windows-latest, ubuntu-latest, macos-latest]
-        python: ["3.9", "3.13"]
+        include:
+          - { system: windows-latest, python: "3.9" }
+          - { system: windows-latest, python: "3.13" }
+          - { system: ubuntu-latest, python: "3.13" }
+          - { system: macos-latest, python: "3.13" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install chess pytest
-      - run: python -m pytest -v test_engine_ready.py
+      - run: python -m pip install chess pytest pytest-xdist
+      - run: python -m pytest -v -n 4 test_engine_ready.py
+
+  engine:
+    name: a real engine on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install chess
+      - run: gh release download v0.8.0 --repo carlok/labzero --pattern labzero-windows-x86_64-avx2.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python engine_ready.py labzero-windows-x86_64-avx2.exe
+      - run: python -c "print(open('request.txt', encoding='utf-8').read())"

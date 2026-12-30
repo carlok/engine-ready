@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import chess
 import pytest
 
 import engine_ready
@@ -49,7 +50,10 @@ while True:
             time.sleep(clock + 0.2)
         elif FAULT == "hang" and moves > 5:
             continue
-        print("bestmove", "a1a1" if FAULT == "illegal" and moves > 5 else random.choice(list(board.legal_moves)))
+        elif FAULT == "short table" and board.fullmove_number > 128:
+            sys.exit(1)
+        answer = {"illegal": "a1a1", "no move": "0000"}.get(FAULT) if 5 < moves else None
+        print("bestmove", answer or random.choice(list(board.legal_moves)))
     elif words[0] == "quit" and FAULT != "no quit":
         break
     sys.stdout.flush()
@@ -63,6 +67,8 @@ FAULTS = {
     "late": "lost on time",
     "hang": "no 'bestmove' within",
     "illegal": "illegal move a1a1",
+    "no move": "illegal move 0000",
+    "short table": "After 150 moves in one game",
     "no quit": "does not stop within 5 seconds",
     "child": "keep running after `quit`",
 }
@@ -127,3 +133,11 @@ def test_missing_dlls(tmp_path):
     assert kind == engine_ready.FIX and "libstdc++-6.dll, VCRUNTIME140.dll" in text
     (tmp_path / "libstdc++-6.dll").touch()
     assert "libstdc++" not in engine_ready.check_windows(exe)[0][1]
+
+
+def test_long_game_could_really_be_played():
+    board = chess.Board()
+    for move in engine_ready.long_game():
+        assert not board.is_game_over(claim_draw=True)
+        board.push_uci(move)
+    assert board.fullmove_number > engine_ready.LONG_GAME and not board.is_game_over(claim_draw=True)

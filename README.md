@@ -22,6 +22,7 @@ fix (`FIX`), what to look at (`LOOK`) and what is fine (`ok`), and writes `reque
 | the Windows program needs no unusual DLL | otherwise it does not start on another computer |
 | nothing keeps running after `quit` | after a hundred games there would be a hundred processes |
 | short games with a repeating clock and with an increment | crashes, illegal moves and losses on time |
+| a game of 150 moves | some engines have room for 128 |
 
 On Linux or macOS, add `--windows my-engine-1.0.exe` to look at the DLLs of your Windows build too.
 

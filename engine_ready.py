@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import random
 import re
 import shutil
 import struct
@@ -42,6 +43,7 @@ OPENINGS = [
 # What the lists play, shortened: (name, seconds, moves until the clock is refilled, increment)
 CLOCKS = [("40 moves in 20 s, repeating", 20.0, 40, 0.0), ("10 s + 0.1 s per move", 10.0, 0, 0.1)]
 MOST_MOVES = 90
+LONG_GAME = 150  # moves; some engines have room for 128 only
 # DLLs that every Windows has. Compilers like to need others.
 WINDOWS = set(
     """kernel32 kernelbase user32 gdi32 advapi32 shell32 ole32 oleaut32 msvcrt ucrtbase ntdll ws2_32
@@ -176,7 +178,7 @@ def check_options(options: dict[str, dict[str, str]]) -> list[tuple[str, str]]:
             notes.append((LOOK, f"`{name}` is on by default. CCRL does not test engines that learn while playing."))
         elif re.search(r"limit.?strength", name, re.IGNORECASE):
             notes.append((FIX, f"`{name}` is on by default, so testers would measure a weaker engine."))
-    if len(options) > 40:
+    if len(options) > 25:
         notes.append((LOOK, f"{len(options)} options. Testers need Hash and Threads and have to find them."))
     return notes
 
@@ -282,6 +284,48 @@ def check_life(command: list[str], options: dict[str, str]) -> list[tuple[str, s
     return notes
 
 
+def long_game() -> list[str]:
+    """Moves without a capture, a repeated position or any other end of the game."""
+    board, played, choice = chess.Board(), [], random.Random(1)
+    while len(played) < 2 * LONG_GAME:
+        moves = [move for move in board.legal_moves if not board.is_capture(move) and not move.promotion]
+        pawns = [move for move in moves if board.piece_type_at(move.from_square) == chess.PAWN]
+        others = [move for move in moves if move not in pawns]
+        good = []
+        for move in sorted(pawns if board.halfmove_clock > 30 and pawns else others or pawns, key=str):
+            board.push(move)
+            if not board.is_check() and not board.is_repetition(2) and not board.is_game_over():
+                good.append(move)
+            board.pop()
+        board.push(choice.choice(good))
+        played.append(board.peek().uci())
+    return played
+
+
+def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[str, str]]:
+    played = long_game()
+    board = chess.Board()
+    for move in played:
+        board.push_uci(move)
+    engine = Engine(command)
+    try:
+        engine.start(options)
+        engine.send("ucinewgame")
+        engine.send("position startpos moves " + " ".join(played))
+        engine.send("isready")
+        engine.wait("readyok", 30)
+        engine.send("go wtime 5000 btime 5000 winc 100 binc 100")
+        _, seen = engine.wait("bestmove", 5 + GRACE)
+        answer = (seen[-1].split() + [""])[1]
+        if answer not in {move.uci() for move in board.legal_moves}:
+            raise Problem(f"illegal move {answer or '(none)'}")
+    except Problem as problem:
+        return [(FIX, f"After {LONG_GAME} moves in one game: {problem}.")]
+    finally:
+        engine.quit()
+    return [(GOOD, f"It still plays after {LONG_GAME} moves in one game.")]
+
+
 def play(command: list[str], options: dict[str, str], clock: tuple, opening: str) -> dict:
     """One game of the engine against itself."""
     name, seconds, moves_each, increment = clock
@@ -313,10 +357,9 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
             took, answer = when - started, (seen[-1].split() + [""])[1]
             if took > left[side] + GRACE:
                 raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
-            try:
-                board.push_uci(answer)
-            except ValueError:
-                raise Problem(f"illegal move {answer or '(none)'} in {board.fen()}") from None
+            if answer not in {move.uci() for move in board.legal_moves}:
+                raise Problem(f"illegal move {answer or '(none)'} in {board.fen()}")
+            board.push_uci(answer)
             played.append(answer)
             turns[side] += 1
             left[side] += increment - took
@@ -368,7 +411,7 @@ def request(seen: list[str], options: dict[str, dict[str, str]], notes: list[tup
 - Author and nationality: {said.get('author', '[your name]')}, [your country]
 - Open source: [yes/no, licence, link]
 - Homepage: [link]
-- Download: [link to a Windows .exe; the CCRL testers use AVX2]
+- Download: [link to a Windows .exe for AVX2, not AVX-512]
 - Written by me or with AI: [how much, and with what]
 - Evaluation: [hand-written, or a network: your own or borrowed? trained on which data?]
 - Based on another engine: [no / which one; thanks to]
@@ -415,6 +458,7 @@ def main() -> int:
     size = next((name for name in options if name.lower() == "hash"), None)
     settings = {size: "64"} if size else {}
     notes += check_life(command, {size: "256"} if size else {})
+    notes += check_long_game(command, settings)
     print(f"Playing {2 * args.games} short games, {args.jobs} at a time ...", file=sys.stderr)
     todo = [(clock, OPENINGS[(i + 4 * j) % len(OPENINGS)]) for j, clock in enumerate(CLOCKS) for i in range(args.games)]
     with ThreadPoolExecutor(args.jobs) as pool:

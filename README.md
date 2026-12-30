@@ -9,10 +9,14 @@ request with the details the testers want to know.
 
 With [uv](https://docs.astral.sh/uv/) it is one command, and you do not even need Python:
 
-    uvx --from https://github.com/carlok/engine-ready/releases/download/v1.0.0/engine_ready-1.0.0-py3-none-any.whl engine-ready my-engine-1.0.exe
+    uvx engine-ready my-engine-1.0.exe
 
-With Python 3.9 or newer, install the same file with `pip install https://...whl` and run
-`engine-ready my-engine-1.0.exe`. Or take only the script, `engine_ready.py`:
+With Python 3.9 or newer:
+
+    pip install engine-ready
+    engine-ready my-engine-1.0.exe
+
+Or take only the script, `engine_ready.py`:
 
     pip install chess
     python engine_ready.py my-engine-1.0.exe
@@ -65,7 +69,7 @@ The exit code is 0 if there is nothing to fix, 1 if there is, and 2 if the comma
     {
       "format": 1,
       "tool": "engine-ready",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "engine": {"name": "Toy 0.9", "author": "Ada", "file": "toy-1.0.exe"},
       "ready": false,
       "counts": {"fix": 1, "look": 1, "ok": 3},
@@ -77,7 +81,7 @@ The checks are called `dlls`, `start`, `identity`, `options`, `clock-and-quit`, 
 `positions`, `settings`, `games` and `lines`. The texts may change, these names and the levels
 `fix`, `look` and `ok` will not without a new number of the format. On GitHub, for example:
 
-    - run: pip install https://github.com/carlok/engine-ready/releases/download/v1.0.0/engine_ready-1.0.0-py3-none-any.whl
+    - run: pip install engine-ready
     - run: engine-ready --games 1 --json result.json ./my-engine
 
 ## What it does not do

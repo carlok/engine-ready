@@ -1,3 +1,6 @@
 __pycache__/
 .pytest_cache/
 request.txt
+build/
+dist/
+*.egg-info/

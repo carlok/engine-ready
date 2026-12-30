@@ -1,0 +1,27 @@
+name: Release
+
+# git tag -a v1.0.0, with the release notes as its message, then git push origin v1.0.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build
+      - run: python -m build
+      - run: python -m pip install dist/*.whl
+      - name: The tag and the program say the same version
+        run: test "$(engine-ready --version)" = "engine-ready ${GITHUB_REF_NAME#v}"
+      - run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" # with its message
+      - run: gh release create "$GITHUB_REF_NAME" dist/* engine_ready.py --verify-tag --title "engine-ready ${GITHUB_REF_NAME#v}" --notes-from-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

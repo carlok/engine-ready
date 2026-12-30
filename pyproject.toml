@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "engine-ready"
+description = "Check a chess engine before you ask a rating list to test it"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "labzero contributors" }]
+keywords = ["chess", "uci", "engine", "testing"]
+requires-python = ">=3.9"
+dependencies = ["chess>=1.11"]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/carlok/engine-ready"
+
+[project.scripts]
+engine-ready = "engine_ready:main"
+
+[tool.setuptools]
+py-modules = ["engine_ready"]
+
+[tool.setuptools.dynamic]
+version = { attr = "engine_ready.__version__" }

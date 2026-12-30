@@ -52,6 +52,8 @@ while True:
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=subprocess.DEVNULL)
     elif words[0] == "setoption" and words[2] == "Threads" and FAULT == "one of two threads":
         sys.exit(1)
+    elif words[0] == "setoption" and words[2] == "Threads" and "threads:" in FAULT:
+        FAULT = FAULT.split(": ")[1]
     elif words[0] == "setoption" and words[2] == "EvalFile":
         if FAULT == "network beside it" and "engine ready" in line:
             sys.exit(1)
@@ -81,6 +83,8 @@ while True:
         clock = int(words[words.index("wtime" if board.turn else "btime") + 1]) / 1000
         if FAULT == "no first move":
             sys.exit(1)
+        elif FAULT == "slow":
+            time.sleep(clock + 0.5)
         elif clock > 50:
             time.sleep(0 if FAULT == "instant" else 0.5)
         elif FAULT == "crash" and moves > 5:
@@ -92,6 +96,8 @@ while True:
         elif FAULT == "short table" and board.fullmove_number > 128:
             sys.exit(1)
         answer = {"illegal": "a1a1", "no move": "0000"}.get(FAULT) if 5 < moves else None
+        if FAULT == "wrong":
+            answer = "a1a1"
         if FAULT == "lost" and board.fullmove_number > 128:
             answer = "a1a1"
         legal = sorted(board.legal_moves, key=str)
@@ -121,6 +127,8 @@ FAULTS = {
     "capital": "in small letters)",
     "threads and network": None,
     "one of two threads": "With 2 threads: it stopped running",
+    "threads: wrong": "With 2 threads: illegal move a1a1.",
+    "threads: slow": "With 2 threads: no 'bestmove' within 5 seconds.",
     "network beside it": "With its network toy.nnue in another folder: it stopped running",
     "network without a space": "With its network toy.nnue in another folder: it stopped running",
     "no lines": None,
@@ -267,6 +275,7 @@ def test_it_sets_the_hash(toy, quick, settings, capsys):
 
 def test_the_options_that_are_given_are_used_everywhere(toy, quick, settings, tmp_path, capsys):
     given = ["--option", "evalfile=toy.nnue", "--option", "Threads=3", "--games", "1"]
+    (tmp_path / "3").touch()  # a file with this name does not make 3 a path
     assert engine_ready.main([*given, *toy("threads and network")]) == 0, capsys.readouterr().out
     net = f"EvalFile={tmp_path / 'toy.nnue'}"  # the whole path: it starts somewhere else
     first, life, *others = settings
@@ -599,6 +608,9 @@ def test_read_options():
         ("spin default 0.5 min 0 max 1.5", None, ""),
         ("spin default 1 min 0 max 99999999999", None, ""),
         ("check default true", None, ""),
+        ("spin default 64 min 1 max 1024 MB", None, ""),
+        ("spin default 64 min 1 max 1024 var 16 var 32", None, ""),
+        ("check default false min 0 max 0", None, ""),
         ("string", None, ""),
         ("string default", None, ""),
         ("button", None, ""),
@@ -632,6 +644,8 @@ def test_option_lines_that_cannot_be_read():
         (["option name Hash type spin default 256 min 256 max 1024"], GOOD, "Hash can be set"),
         (["option name Hash type string default big"], FIX, "Hash cannot be set to 256 MB"),
         (["option name Hash type spin default 16"], LOOK, "does not say how large it may be"),
+        (["option name Hash type spin default 16 min 1 max 1024 MB"], GOOD, "Hash can be set"),
+        (["option name Hash type spin default +16 min +1 max +1024"], GOOD, "Hash can be set"),
         (["option name Hash type spin default 16 min 1"], LOOK, "does not say how large it may be"),
         (["option name Hash type spin default 16 max 1024"], GOOD, "Hash can be set"),
         ([HASH, "option name Threads type spin default 4 min 1 max 8"], LOOK, "more than one thread"),
@@ -768,13 +782,53 @@ def test_two_networks_move_together(toy, quick, settings, tmp_path):
     assert first != second and first.name == second.name == "toy.nnue"
 
 
-def test_no_room_for_a_copy_of_the_network(toy, quick, monkeypatch):
+@pytest.fixture
+def temporary(tmp_path, monkeypatch):
+    """An empty folder for temporary files."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setattr(engine_ready.tempfile, "tempdir", str(folder))
+    return folder
+
+
+def test_a_folder_that_many_engines_cannot_read(toy, quick, temporary, monkeypatch):
+    accent = temporary / "Zo\u00e9"
+    accent.mkdir()
+    monkeypatch.setattr(engine_ready.tempfile, "tempdir", str(accent))
+    ((kind, text),) = engine_ready.check_settings(toy("network beside it"), engine_ready.read_options([NET]), {})
+    assert kind == LOOK and "was not tried: " in text and "Zo\u00e9" in text and not list(accent.iterdir())
+
+
+def test_a_network_of_several_files(toy, quick, temporary, monkeypatch, tmp_path):
+    for name in ("toy.nnue.data", "toy.nnue_more", "other.nnue"):
+        (tmp_path / name).write_text(name)
+    copied = []
+    copy = engine_ready.shutil.copyfile
+    monkeypatch.setattr(engine_ready.shutil, "copyfile", lambda a, b: copied.append(Path(b).name) or copy(a, b))
+    ((kind, _),) = engine_ready.check_settings(toy("threads and network"), engine_ready.read_options([NET]), {})
+    assert kind == GOOD and sorted(copied) == ["toy.nnue", "toy.nnue.data", "toy.nnue_more"]
+    assert not list(temporary.iterdir())
+
+
+def test_nothing_is_left_after_control_c(toy, quick, temporary, monkeypatch):
+    def interrupted(*_):
+        assert list(temporary.iterdir())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine_ready, "think", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        engine_ready.check_settings(toy("threads and network"), engine_ready.read_options([NET]), {})
+    assert not list(temporary.iterdir())
+
+
+def test_no_room_for_a_copy_of_the_network(toy, quick, temporary, monkeypatch):
     def full(*_):
         raise OSError("disk full")
 
     monkeypatch.setattr(engine_ready.shutil, "copyfile", full)
     notes = engine_ready.check_settings(toy(), engine_ready.read_options([NET]), {})
     assert notes == [(LOOK, "Its network toy.nnue in another folder was not tried: disk full.")]
+    assert not list(temporary.iterdir())
 
 
 # --- Positions given as FEN
@@ -822,6 +876,19 @@ def test_only_an_engine_that_reads_all_of_it_can_answer(what, fen, moves):
 
 def test_positions(toy, quick):
     assert engine_ready.check_positions(toy(), {}) == [(GOOD, "It reads positions given as FEN: 12 of 12.")]
+
+
+def test_each_position_is_a_new_game(toy, quick, monkeypatch):
+    sent = []
+
+    class Watched(engine_ready.Engine):
+        def send(self, line):
+            sent.append(line.split(" ")[0])
+            super().send(line)
+
+    monkeypatch.setattr(engine_ready, "Engine", Watched)
+    engine_ready.check_positions(toy(), {})
+    assert sent == ["uci", "isready", *["ucinewgame", "position", "isready", "go"] * 12, "quit"]
 
 
 def test_positions_after_a_crash(toy, quick):
@@ -1041,6 +1108,11 @@ def test_check_lines():
     good, silent = (board, ["info pv e2e4", "bestmove e2e4"]), (board, ["bestmove e2e4"])
     illegal, other = (board, ["info pv e2e4 a1a1", "bestmove e2e4"]), (board, ["info pv d2d4", "bestmove e2e4"])
     assert engine_ready.check_lines([]) == engine_ready.check_lines([{"said": [silent]}]) == []
+    for line in ("info string using pv table", "info depth 1 pv", "info depth 1 score cp 3"):
+        assert engine_ready.check_lines([{"said": [(board, [line, "bestmove e2e4"])]}]) == []
+    for line in ("info pv Nf3 Nf6", "info depth 1 pv E2E4", "info pv 0000 e7e5"):
+        ((kind, text),) = engine_ready.check_lines([{"said": [(board, [line, "bestmove e2e4"]), silent]}])
+        assert kind == LOOK and text == f"Its expected lines are not moves like e2e4. First: `{line}`."
     assert engine_ready.check_lines([{"said": [good, silent]}]) == [(GOOD, "The lines it expects are legal and start with its move.")]
     notes = engine_ready.check_lines([{"said": [good, illegal]}, {"said": [other, illegal]}])
     assert [kind for kind, _ in notes] == [LOOK, LOOK]

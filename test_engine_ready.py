@@ -48,9 +48,22 @@ while True:
     elif words[0] == "isready":
         print("readyok")
     elif words[0] == "position":
-        board = chess.Board()
-        for move in words[3:]:
-            board.push_uci(move)
+        given = words[1] == "fen"
+        if given and FAULT == "no fen":
+            sys.exit(1)
+        board = chess.Board(" ".join(words[2:8])) if given else chess.Board()
+        if given and FAULT == "no en passant":
+            board.ep_square = None
+        if given and FAULT == "always white":
+            board.turn = chess.WHITE
+        if given and FAULT == "castles anyway":
+            board.castling_rights = board.rooks & (chess.BB_A1 | chess.BB_H1 | chess.BB_A8 | chess.BB_H8)
+        for move in words[words.index("moves") + 1:] if "moves" in words else []:
+            if given and FAULT == "forgets the rook":  # the king moves alone
+                board.set_piece_at(chess.parse_square(move[2:]), board.remove_piece_at(chess.parse_square(move[:2])))
+                board.turn = not board.turn
+            else:
+                board.push_uci(move)
     elif words[0] == "go":
         moves += 1
         clock = int(words[words.index("wtime" if board.turn else "btime") + 1]) / 1000
@@ -60,7 +73,7 @@ while True:
             time.sleep(0 if FAULT == "instant" else 0.5)
         elif FAULT == "crash" and moves > 5:
             sys.exit(1)
-        elif FAULT == "late" and moves > 5:
+        elif FAULT == "late" and moves > 5 and not given:
             time.sleep(clock + 0.2)
         elif FAULT == "hang" and moves > 5:
             continue
@@ -69,7 +82,14 @@ while True:
         answer = {"illegal": "a1a1", "no move": "0000"}.get(FAULT) if 5 < moves else None
         if FAULT == "lost" and board.fullmove_number > 128:
             answer = "a1a1"
-        print("bestmove", answer or random.choice(list(board.legal_moves)))
+        legal = sorted(board.legal_moves, key=str)
+        if FAULT == "castles anyway":
+            legal = [move for move in legal if board.is_castling(move)] or legal
+        if not answer and legal:
+            answer = str(legal[0] if given else random.choice(legal))
+        if FAULT == "capital" and len(answer) == 5:
+            answer = answer[:4] + answer[4].upper()
+        print("bestmove", answer or "0000")
     elif words[0] == "quit" and FAULT != "no quit":
         break
     sys.stdout.flush()
@@ -82,6 +102,12 @@ FAULTS = {
     "book": "`OwnBook` is on by default",
     "no limits": "`Style` has no number for min and max",
     "odd default": "`Style` has 500 as default",
+    "capital": "in small letters)",
+    "no fen": "of 12 positions given as FEN failed: castling is not allowed. First: it stopped running",
+    "no en passant": "2 of 12 positions given as FEN failed: only en passant is legal. First: illegal move 0000",
+    "always white": "of 12 positions given as FEN failed",
+    "castles anyway": "4 of 12 positions given as FEN failed: castling is not allowed. First: illegal move e1g1",
+    "forgets the rook": "4 of 12 positions given as FEN failed: castling moves the rook too. First: illegal move",
     "instant": "Does it read the clock?",
     "crash": "it stopped running",
     "late": "lost on time",
@@ -525,6 +551,64 @@ def test_damaged_windows_programs(wrong, tmp_path):
 
 def test_missing_windows_program(tmp_path):
     assert engine_ready.check_windows(tmp_path / "none.exe")[0][0] == FIX
+
+
+# --- Positions given as FEN
+
+
+def test_the_positions_come_in_both_colours():
+    positions = engine_ready.POSITIONS
+    assert len(positions) == 12 and len({fen for _, fen, _ in positions}) == 12
+    for (what, fen, moves), (same, mirrored, answered) in zip(positions[::2], positions[1::2]):
+        assert what == same and chess.Board(fen).mirror().fen() == mirrored
+        assert [move.translate(str.maketrans("18", "81")) for move in moves.split()] == answered.split()
+
+
+@pytest.mark.parametrize("what, fen, moves", engine_ready.POSITIONS)
+def test_only_an_engine_that_reads_all_of_it_can_answer(what, fen, moves):
+    board = chess.Board(fen)
+    assert board.is_valid()
+    if what == "castling is not allowed":  # it would be the only mate, so an engine that thinks it may castle does
+        castling = {"e1g1", "e1c1", "e8g8", "e8c8"}
+        assert not castling & {move.uci() for move in board.legal_moves}
+        board.castling_rights = board.rooks
+        mates = []
+        for move in list(board.legal_moves):
+            board.push(move)
+            mates += [move.uci()] if board.is_checkmate() else []
+            board.pop()
+        assert len(mates) == 1 and mates[0] in castling
+    elif what == "castling moves the rook too":
+        rook, alone = board.rooks, board.copy()
+        assert board.is_castling(chess.Move.from_uci(moves))
+        board.push_uci(moves)
+        assert board.rooks != rook and board.legal_moves.count() == 1
+        king = chess.Move.from_uci(moves)
+        alone.set_piece_at(king.to_square, alone.remove_piece_at(king.from_square))
+        alone.turn, alone.castling_rights = not alone.turn, 0
+        assert alone.is_valid() and alone.legal_moves.count() > 3
+    elif what == "only en passant is legal":
+        (move,) = board.legal_moves
+        assert board.is_en_passant(move)
+        board.ep_square = None
+        assert not any(board.legal_moves)
+    else:
+        assert what == "only a promotion is legal" and all(move.promotion for move in board.legal_moves)
+
+
+def test_positions(toy, quick):
+    assert engine_ready.check_positions(toy(), {}) == [(GOOD, "It reads positions given as FEN: 12 of 12.")]
+
+
+def test_positions_after_a_crash(toy, quick):
+    ((kind, text),) = engine_ready.check_positions(toy("no fen"), {})
+    assert kind == FIX and text.startswith("1 of 12") and text.endswith(" The other 11 were not tried.")
+    assert engine_ready.POSITIONS[0][1] in text
+
+
+def test_positions_when_it_does_not_even_start(toy, quick, monkeypatch):
+    monkeypatch.setattr(engine_ready, "START", 1)
+    assert engine_ready.check_positions(toy("silent"), {}) == [(FIX, "It does not start: no 'uciok' within 1 seconds.")]
 
 
 # --- Games

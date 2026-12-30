@@ -582,6 +582,8 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
     notes = []
     for clock in CLOCKS:
         some = [g for g in games if g["clock"] == clock[0]]
+        if not some:
+            continue
         bad = [g["problem"] for g in some if g["problem"]]
         if bad:
             notes.append((FIX, f"{clock[0]}: {len(bad)} of {len(some)} games failed. First: {bad[0]}."))

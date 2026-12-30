@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import takewhile
 from pathlib import Path
 
 import chess
@@ -510,7 +511,7 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
         board.push_uci(move)
     left, turns, unused = {True: seconds, False: seconds}, {True: 0, False: 0}, []
     used = {True: 0.0, False: 0.0}  # since the clock was last refilled
-    game = {"clock": name, "problem": None, "moves": 0, "unused": unused}
+    game = {"clock": name, "problem": None, "moves": 0, "unused": unused, "said": []}
     sides = {}
     try:
         for side in (True, False):
@@ -526,6 +527,7 @@ def play(command: list[str], options: dict[str, str], clock: tuple, opening: str
                 go += f" winc {int(1000 * increment)} binc {int(1000 * increment)}"
             took, seen = think(engine, "startpos moves " + " ".join(played), go, left[side] + OVERTIME)
             answer = answer_in(seen)
+            game["said"].append((board.copy(stack=False), seen))
             if took > left[side] + GRACE:
                 raise Problem(f"lost on time, {1000 * (took - left[side]):.0f} ms too late at move {turns[side] + 1}")
             if fault := fault_in(answer, board):
@@ -563,6 +565,63 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
             share = sum(unused) / len(unused)
             notes.append((LOOK, f"{clock[0]}: it leaves {share:.0%} of its time unused."))
     return notes
+
+
+# --- The lines it shows. Only after the games: other games run meanwhile, and their clocks would lose time.
+
+
+def read_line(line: str) -> tuple[list[str], int | None, bool, bool]:
+    """The moves it expects, in how many moves it sees mate, whether the score is only a bound, whether it is the best line."""
+    words = line.split()
+    words = words[: words.index("string")] if "string" in words else words
+    if words[:1] != ["info"]:
+        return [], None, False, True
+    after = {word: words[words.index(word) + 1 :] for word in ("pv", "mate", "multipv") if word in words}
+    moves = list(takewhile(re.compile("[a-h][1-8][a-h][1-8][a-zA-Z]?").fullmatch, after.get("pv", [])))
+    mate = next((int(word) for word in after.get("mate", [])[:1] if re.fullmatch(r"-?\d+", word)), None)
+    return moves, mate, "lowerbound" in words or "upperbound" in words, after.get("multipv", ["1"])[:1] == ["1"]
+
+
+def faults_in_lines(board: chess.Board, seen: list[str]) -> dict[str, str]:
+    """What is wrong with the lines before a move: the kind, and the first example."""
+    faults, last = {}, None
+    for line in seen:
+        moves, mate, bound, best = read_line(line)
+        if not moves:
+            continue
+        example = f"`{line if len(line) <= 200 else line[:200] + ' ...'}` in {board.fen()}"
+        if best:
+            last = (moves[0], bound, example)
+        after, needed = board.copy(stack=False), 0 if not mate or bound else 2 * mate - 1 if mate > 0 else -2 * mate
+        try:
+            for i, move in enumerate(map(str.lower, moves), 1):
+                if after.push_uci(move).uci() != move:
+                    raise ValueError("not how this move is written")
+                if i == needed and not after.is_checkmate():
+                    faults.setdefault("mate", example)
+                    break
+        except ValueError:
+            faults.setdefault("illegal", example)
+    if last and not last[1] and last[0].lower() != answer_in(seen).lower():
+        faults["other"] = last[2]
+    return faults
+
+
+def check_lines(games: list[dict]) -> list[tuple[str, str]]:
+    said = [(board, seen) for game in games for board, seen in game["said"]]
+    if not any(" pv " in line for _, seen in said for line in seen):
+        return []
+    found = [faults_in_lines(board, seen) for board, seen in said]
+    notes = []
+    for kind, text in (
+        ("illegal", "Its expected line has an illegal move"),
+        ("mate", "It announces a mate that is none"),
+        ("other", "Its last line does not start with the move it plays"),
+    ):
+        examples = [faults[kind] for faults in found if kind in faults]
+        if examples:
+            notes.append((LOOK, f"{text} ({len(examples)} of {len(said)} moves). First: {examples[0]}."))
+    return notes or [(GOOD, "The lines it expects are legal and start with its move.")]
 
 
 # --- The request
@@ -658,7 +717,7 @@ def main(given: list[str] | None = None) -> int:
     todo = [(clock, OPENINGS[(i + 4 * j) % len(OPENINGS)]) for j, clock in enumerate(CLOCKS) for i in range(args.games)]
     with ThreadPoolExecutor(args.jobs) as pool:
         games = list(pool.map(lambda t: play(command, settings, *t), todo))
-    notes += check_games(games)
+    notes += check_games(games) + check_lines(games)
 
     order = {FIX: 0, LOOK: 1, GOOD: 2}
     for kind, text in sorted(notes, key=lambda note: order[note[0]]):

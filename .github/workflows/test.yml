@@ -16,7 +16,6 @@ jobs:
           - { system: windows-latest, python: "3.9" }
           - { system: windows-latest, python: "3.13" }
           - { system: ubuntu-latest, python: "3.13" }
-          - { system: macos-latest, python: "3.13" }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

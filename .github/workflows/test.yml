@@ -32,9 +32,22 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: python -m pip install chess
+      - run: python -m pip install .
       - run: gh release download v0.8.0 --repo carlok/labzero --pattern labzero-0.8.0-windows-x86_64-avx2.exe
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: python engine_ready.py labzero-0.8.0-windows-x86_64-avx2.exe
+      - run: engine-ready labzero-0.8.0-windows-x86_64-avx2.exe
       - run: python -c "print(open('request.txt', encoding='utf-8').read())"
+
+  package:
+    name: the package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+      - run: python -m pip install build
+      - run: python -m build
+      - run: python -m pip install dist/*.whl
+      - run: cd / && engine-ready --version

@@ -7,6 +7,13 @@ on time. It does not start on my computer. How do I turn off the book? Where doe
 come from? This script looks for those problems before you ask for a test, and prepares the
 request with the details the testers want to know.
 
+With [uv](https://docs.astral.sh/uv/) it is one command, and you do not even need Python:
+
+    uvx --from https://github.com/carlok/engine-ready/releases/download/v1.0.0/engine_ready-1.0.0-py3-none-any.whl engine-ready my-engine-1.0.exe
+
+With Python 3.9 or newer, install the same file with `pip install https://...whl` and run
+`engine-ready my-engine-1.0.exe`. Or take only the script, `engine_ready.py`:
+
     pip install chess
     python engine_ready.py my-engine-1.0.exe
     python engine_ready.py java -jar my-engine-1.0.jar
@@ -19,12 +26,25 @@ fix (`FIX`), what to look at (`LOOK`) and what is fine (`ok`), and writes `reque
 | the version number in the engine's name and in the file name | testers keep many versions of many engines |
 | Hash can be set to 256 MB, one thread by default | the usual settings of the CCRL testers |
 | own book, learning and limited strength are off | the lists use their own openings, and CCRL does not test engines that learn |
+| every option has a valid default and valid limits | with one wrong option, fastchess does not start the match |
 | the Windows program needs no unusual DLL | otherwise it does not start on another computer |
 | nothing keeps running after `quit` | after a hundred games there would be a hundred processes |
 | short games with a repeating clock and with an increment | crashes, illegal moves and losses on time |
 | a game of 150 moves | some engines have room for 128 |
+| twelve positions given as FEN, where only en passant, a promotion or the answer to a castling move is legal, or castling is not allowed | an engine that overlooks a part of the FEN plays an illegal move |
+| promotions in small letters | `c2c1Q` instead of `c2c1q` loses the game |
+| it plays with two threads, and with its network in another folder | testers change these settings |
+| the lines it shows are legal, start with its move, and end in mate if it says so | programs for matches warn about it |
 
 On Linux or macOS, add `--windows my-engine-1.0.exe` to look at the DLLs of your Windows build too.
+
+To test with other settings, add `--option NAME=VALUE` before the engine, as often as you like. They
+are used in every check:
+
+    engine-ready --option "EvalFile=D:\my nets\big.nnue" --option Threads=4 my-engine-1.0.exe
+
+By itself, the script tries another folder only if the default of a network option is a file next to
+the engine. It cannot see whether an engine ignores the path and silently uses another network.
 
 What it does not do: measure strength, look for copied code, or check every UCI command. For
 the commands there are `fastchess --compliance` and
@@ -41,6 +61,10 @@ and on macOS once a week. The run fails if the tests cover less than 98% of the 
 
     pip install pytest pytest-cov
     python -m pytest --cov=engine_ready --cov-branch --cov-report=term-missing
+
+Thanks to Jeff (jromang) for suggesting the checks of options, promotions, networks, FEN positions
+and expected lines. Their [Fastchess-GUI](https://github.com/jromang/fastchess-gui) checks engines
+from the testers' side, and runs the tournaments too.
 
 The code was written by an AI (Claude) under a person's direction. MIT licence: take it,
 change it, rename it.

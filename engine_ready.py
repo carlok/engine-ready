@@ -4,6 +4,8 @@
     python engine_ready.py my-engine.exe
     python engine_ready.py java -jar my-engine.jar
 
+Installed as a package, it is called engine-ready.
+
 Looks for the things that make the testers of rating lists write back: no version number,
 missing DLLs, games lost on time, an opening book that is on. Takes about two minutes with
 eight processor cores, longer with fewer. Then it writes a request with the details they ask
@@ -29,6 +31,8 @@ from itertools import takewhile
 from pathlib import Path
 
 import chess
+
+__version__ = "1.0.0"
 
 FIX, LOOK, GOOD = "FIX ", "LOOK", "ok  "
 GRACE = 0.02  # seconds: the measuring itself is not exact
@@ -648,7 +652,7 @@ def request(seen: list[str], options: dict[str, dict], notes: list, games: list[
 - If the source is closed: [may an author the testers trust look at it in private?]
 - Settings: Hash {'can be set' if 'hash' in names else 'cannot be set'}, threads: {threads}, own book: {'option ' + ', '.join(book) if book else 'none'}
 
-Checked with engine_ready.py: {played} of {len(games)} short games against itself without a problem, \
+Checked with engine-ready {__version__}: {played} of {len(games)} short games against itself without a problem, \
 {open_points} open point{'' if open_points == 1 else 's'}{f" (with {', '.join(chosen)} set)" if chosen else ''}.
 """
 
@@ -664,6 +668,7 @@ def find_engine(given: list[str]) -> tuple[list[str], Path | None]:
 def main(given: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="engine", help="the engine, with its arguments")
+    parser.add_argument("--version", action="version", version=f"engine-ready {__version__}")
     parser.add_argument("--games", type=int, default=4, help="games for each of the two clocks (default 4)")
     parser.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="games at a time")
     parser.add_argument("--option", action="append", default=[], metavar="NAME=VALUE", help="set this in every check")

@@ -206,6 +206,13 @@ def test_a_name_the_screen_cannot_show(toy, tmp_path):
     assert "\u0160ah 1.2" in (tmp_path / "request.txt").read_text(encoding="utf-8")
 
 
+def test_it_says_its_own_version(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        engine_ready.main(["--version"])
+    assert stopped.value.code == 0 and capsys.readouterr().out == f"engine-ready {engine_ready.__version__}\n"
+    assert engine_ready.version_in(f"engine-ready {engine_ready.__version__}") == engine_ready.__version__
+
+
 def test_no_engine_given(capsys):
     with pytest.raises(SystemExit):
         engine_ready.main([])
@@ -955,6 +962,7 @@ def test_request():
     text = engine_ready.request(seen, options, [(FIX, "x"), (LOOK, "y"), (LOOK, "z")], games([None, "late"]))
     for part in ("New engine: Toy 1.2 (request", "Ada L, [your country]", "Hash can be set, threads: one or more"):
         assert part in text
+    assert f"Checked with engine-ready {engine_ready.__version__}: 2 of 4" in text
     assert "own book: option OwnBook" in text and "2 of 4 short games" in text and text.endswith("1 open point.\n")
 
 

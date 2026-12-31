@@ -33,7 +33,7 @@ from pathlib import Path
 
 import chess
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 FIX, LOOK, GOOD = "FIX ", "LOOK", "ok  "
 ORDER = [FIX, LOOK, GOOD]

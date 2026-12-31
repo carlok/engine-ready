@@ -58,6 +58,7 @@ them off, `FORCE_COLOR=1` turns them on.
 | It checks | Because |
 |---|---|
 | the version number in the engine's name and in the file name | testers keep many versions of many engines |
+| the engine names its author | UCI asks for it, and so do the lists |
 | Hash can be set to 256 MB, one thread by default | the usual settings of the CCRL testers |
 | own book, learning and limited strength are off | the lists use their own openings, and CCRL does not test engines that learn |
 | every option has a valid default and valid limits | with one wrong option, fastchess does not start the match |
@@ -69,6 +70,7 @@ them off, `FORCE_COLOR=1` turns them on.
 | promotions in small letters | `c2c1Q` instead of `c2c1q` loses the game |
 | it plays with two threads, and with its network in another folder | testers change these settings |
 | the lines it shows are legal and start with its move; if they are as long as the mate they announce, they end in mate | programs for matches warn about it |
+| it shows a score, in whole numbers | programs for matches use it to end decided games early |
 
 On Linux or macOS, add `--windows my-engine-1.0.exe` to look at the DLLs of your Windows build too.
 
@@ -78,7 +80,9 @@ are used in every check:
     engine-ready --option "EvalFile=D:\my nets\big.nnue" --option Threads=4 my-engine-1.0.exe
 
 By itself, the script tries another folder only if the default of a network option is a file next to
-the engine. It cannot see whether an engine ignores the path and silently uses another network.
+the engine. If it is not, for example because the network is inside the program, the script says that
+no other network was tried: give it one with `--option`. It cannot see whether an engine ignores the
+path and silently uses another network.
 
 ## In a script or in CI
 

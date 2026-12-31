@@ -37,7 +37,7 @@ while True:
     if words[0] == "uci":
         if FAULT == "silent":
             time.sleep(60)
-        print("id name", name, "\\nid author Tester")
+        print("id name", name, "" if FAULT == "no author" else "\\nid author Tester")
         print("option name Hash type spin default 16 min 1 max", 64 if FAULT == "small hash" else 1024)
         if FAULT == "book":
             print("option name OwnBook type check default true")
@@ -46,7 +46,7 @@ while True:
         if "threads" in FAULT:
             print("option name Threads type spin default 1 min 1 max 8")
         if "network" in FAULT:
-            print("option name EvalFile type string default toy.nnue")
+            print("option name EvalFile type string default", "<inside>" if FAULT == "network inside" else "toy.nnue")
         print("uciok")
         if FAULT == "child":
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=subprocess.DEVNULL)
@@ -108,7 +108,8 @@ while True:
         if answer in map(str, legal) and FAULT != "no lines":
             other = str(legal[0] if str(legal[0]) != answer else legal[-1])
             line = {"illegal line": answer + " a1a1", "other line": other}.get(FAULT, answer)
-            print("info depth 1 score", "mate 1" if FAULT == "false mate" else "cp 10", "pv", line)
+            score = {"false mate": "mate 1", "odd score": "cp +0.10"}.get(FAULT, "cp 10")
+            print("info depth 1 score", score, "pv", line)
         if FAULT == "capital" and len(answer) == 5:
             answer = answer[:4] + answer[4].upper()
         print("bestmove", answer or "0000")
@@ -116,10 +117,12 @@ while True:
         break
     sys.stdout.flush()
 '''
+ONLY_LOOK = ["no author", "book", "network inside", "no lines", "odd score", "illegal line", "other line", "false mate", "instant"]
 FAULTS = {
     "none": None,
     "accent": None,
     "no version": "No version number in its name",
+    "no author": "It does not say its author",
     "small hash": "Hash cannot be set to 256 MB",
     "book": "`OwnBook` is on by default",
     "no limits": "`Style` has no number for min and max",
@@ -131,7 +134,9 @@ FAULTS = {
     "threads: slow": "With 2 threads: no 'bestmove' within 5 seconds.",
     "network beside it": "With its network toy.nnue in another folder: it stopped running",
     "network without a space": "With its network toy.nnue in another folder: it stopped running",
-    "no lines": None,
+    "network inside": "No other network was tried for `EvalFile`",
+    "no lines": "It never shows a score",
+    "odd score": "Its score is not a whole number",
     "illegal line": "Its expected line has an illegal move",
     "other line": "Its last line does not start with the move it plays",
     "false mate": "It announces a mate that is none",
@@ -193,7 +198,7 @@ def test_finds_the_fault_and_nothing_else(fault, toy, quick, tmp_path, capsys):
     if FAULTS[fault] is None:
         assert not found, shown
     else:
-        kind = LOOK if fault in ("book", "instant", "illegal line", "other line", "false mate") else FIX
+        kind = LOOK if fault in ONLY_LOOK else FIX
         assert found and all(line.startswith(kind) and FAULTS[fault] in line for line in found), shown
     assert code == int(any(line.startswith(FIX) for line in found))
     assert "Estimated strength" in (tmp_path / "request.txt").read_text(encoding="utf-8")
@@ -555,10 +560,17 @@ def test_version(name, version):
     ],
 )
 def test_identity(name, file, expected):
-    seen = ["Toy by Tester", *([f"id name {name}"] if name else []), "uciok"]
+    seen = ["Toy by Tester", *([f"id name {name}"] if name else []), "id author Tester", "uciok"]
     notes = engine_ready.check_identity(seen, Path(file) if file else None)
     assert [kind for kind, _ in notes] == [kind for kind, _ in expected]
     assert all(part in text for (_, text), (_, part) in zip(notes, expected))
+
+
+@pytest.mark.parametrize("line", ["", "id author", "id author ", "info string id author Tester"])
+def test_no_author(line):
+    remark = (LOOK, "It does not say its author (`id author ...`). UCI asks for it, and the request needs it.")
+    assert engine_ready.check_identity(["id name Toy 1.2", line, "uciok"], None)[1:] == [remark]
+    assert engine_ready.check_identity([line, "uciok"], None)[1:] == [remark]  # and no name
 
 
 HASH = "option name Hash type spin default 16 min 1 max 1024"
@@ -737,27 +749,41 @@ THREADS = "option name Threads type spin default 1 min 1 max 8"
 
 
 @pytest.mark.parametrize(
-    "lines, settings, threads, networks",
+    "lines, settings, expected",
     [
-        ([NET, THREADS], {}, "Threads", ["EvalFile"]),
-        ([NET, THREADS], {"EvalFile": "x", "Threads": "3"}, None, []),
-        ([NET.replace("EvalFile", "Weights_File")], {}, None, ["Weights_File"]),
-        ([NET.replace("EvalFile", "Net Path")], {}, None, ["Net Path"]),
-        ([NET.replace("EvalFile", "Log")], {}, None, []),
-        ([NET.replace("toy.nnue", "inside.nnue")], {}, None, []),
-        ([NET.replace("toy.nnue", "<empty>")], {}, None, []),
-        ([NET.replace("toy.nnue", "")], {}, None, []),
-        ([NET.replace("toy.nnue", ".")], {}, None, []),
-        ([NET.replace("string", "check")], {}, None, []),
-        ([THREADS.replace("max 8", "max 1")], {}, None, []),
-        ([THREADS.replace("max 8", "")], {}, None, []),
-        ([], {}, None, []),
+        ([NET, THREADS], {}, ("Threads", ["EvalFile"], [])),
+        ([NET, THREADS], {"EvalFile": "x", "Threads": "3"}, (None, [], [])),
+        ([NET.replace("EvalFile", "Weights_File")], {}, (None, ["Weights_File"], [])),
+        ([NET.replace("EvalFile", "Net Path")], {}, (None, ["Net Path"], [])),
+        ([NET.replace("EvalFile", "Log")], {}, (None, [], [])),
+        ([NET.replace("toy.nnue", "inside.nnue")], {}, (None, [], ["EvalFile"])),
+        ([NET.replace("toy.nnue", "inside.nnue")], {"EvalFile": "x"}, (None, [], [])),
+        ([NET.replace("toy.nnue", "<empty>")], {}, (None, [], ["EvalFile"])),
+        ([NET.replace("toy.nnue", "")], {}, (None, [], ["EvalFile"])),
+        ([NET.replace("toy.nnue", ".")], {}, (None, [], ["EvalFile"])),
+        ([NET, NET.replace("EvalFile", "Net2").replace("toy", "inside")], {}, (None, ["EvalFile"], ["Net2"])),
+        ([NET.replace("string", "check")], {}, (None, [], [])),
+        ([NET.replace("EvalFile", "Log").replace("toy.nnue", "<empty>")], {}, (None, [], [])),
+        ([THREADS.replace("max 8", "max 1")], {}, (None, [], [])),
+        ([THREADS.replace("max 8", "")], {}, (None, [], [])),
+        ([], {}, (None, [], [])),
     ],
 )
-def test_what_else_can_be_set(lines, settings, threads, networks, tmp_path, monkeypatch):
+def test_what_else_can_be_set(lines, settings, expected, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "toy.nnue").touch()
-    assert engine_ready.other_settings(engine_ready.read_options(lines), settings) == (threads, networks)
+    assert engine_ready.other_settings(engine_ready.read_options(lines), settings) == expected
+
+
+def test_networks_that_are_not_tried(toy, quick, settings):
+    inside = NET.replace("toy.nnue", "<inside>")
+    options = engine_ready.read_options([inside, inside.replace("EvalFile", "Small Net")])
+    ((kind, text),) = engine_ready.check_settings(toy("network inside"), options, {})
+    assert kind == LOOK and settings == []
+    assert text == (
+        "No other network was tried for `EvalFile`, `Small Net`: the default is not a file next to the engine. "
+        'To try one, add `--option "EvalFile=FILE"`.'
+    )
 
 
 def test_other_settings(toy, quick, settings, tmp_path):
@@ -1119,6 +1145,42 @@ def test_check_lines():
     assert [kind for kind, _ in notes] == [LOOK, LOOK]
     assert notes[0][1].startswith("Its expected line has an illegal move (2 of 4 moves). First: `info pv e2e4 a1a1` in ")
     assert notes[1][1].startswith("Its last line does not start with the move it plays (1 of 4 moves). First: `info pv d2d4`")
+
+
+@pytest.mark.parametrize(
+    "line, said",
+    [
+        ("info depth 9 score cp 12 pv e2e4", None),
+        ("info depth 9 score cp -12", None),
+        ("info depth 9 score cp +12 wdl 5 990 5 pv e2e4", None),
+        ("info score mate -3 depth 9", None),
+        ("info depth 9 score cp 12 upperbound pv e2e4", None),
+        ("info depth 9 score lowerbound cp 12 pv e2e4", None),
+        ("info  depth 9  score  cp  12", None),
+        ("info depth 9 score cp 0.12 pv e2e4", "whole"),
+        ("info depth 9 score 12 pv e2e4", "whole"),
+        ("info depth 9 score cp pv e2e4", "whole"),
+        ("info depth 9 score mate +M3", "whole"),
+        ("info depth 9 score", "whole"),
+        ("info depth 9 pv e2e4", "never"),
+        ("info string score cp 12", "never"),
+        ("score cp 12", "never"),
+    ],
+)
+def test_check_scores(line, said):
+    board = chess.Board()
+    good, silent = (board, ["info score cp 1", "bestmove e2e4"]), (board, ["bestmove e2e4"])
+    this = (board, [line, line, "bestmove e2e4"])
+    whole = [(LOOK, f"Its score is not a whole number, like `cp 12` or `mate 3` (2 of 4 moves). First: `{line}`.")]
+    never = [(LOOK, "It never shows a score, like `score cp 12`. Programs for matches use it to end decided games early.")]
+    games = [{"said": [silent, this]}, {"said": [this, silent]}]
+    assert engine_ready.check_scores(games) == {None: [], "whole": whole, "never": never}[said]
+    games = [{"said": [silent, this]}, {"said": [this, good]}]  # moves from a book have no score
+    assert engine_ready.check_scores(games) == (whole if said == "whole" else [])
+
+
+def test_no_scores_without_moves():
+    assert engine_ready.check_scores([]) == engine_ready.check_scores([{"said": []}]) == []
 
 
 def test_lines_are_kept_and_not_looked_at_during_a_game(scripted, monkeypatch):

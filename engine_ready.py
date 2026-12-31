@@ -209,14 +209,17 @@ def read_options(seen: list[str]) -> dict[str, dict]:
 
 def check_identity(seen: list[str], file: Path | None) -> list[tuple[str, str]]:
     name = next((line[8:].strip() for line in seen if line.startswith("id name ")), "")
+    author = (LOOK, "It does not say its author (`id author ...`). UCI asks for it, and the request needs it.")
+    author = [] if about(seen).get("author") else [author]
     notes = []
     if not name:
-        return [(FIX, "It does not say its name (`id name ...`).")]
+        return [(FIX, "It does not say its name (`id name ...`)."), *author]
     version = version_in(name)
     if version:
         notes.append((GOOD, f"It says its name and version: {name}"))
     else:
         notes.append((FIX, f"No version number in its name: `id name {name}`. Testers cannot tell versions apart."))
+    notes += author
     if file:
         ending = re.fullmatch(r"\.[A-Za-z]{2,4}", file.suffix)  # in toy-1.2-linux, ".2-linux" is none
         in_file = file.stem if ending else file.name
@@ -450,23 +453,22 @@ def check_long_game(command: list[str], options: dict[str, str]) -> list[tuple[s
     return [(GOOD, f"It still plays after {LONG_GAME} moves in one game.")]
 
 
-def other_settings(options: dict[str, dict], settings: dict[str, str]) -> tuple[str | None, list[str]]:
-    """What can be tried besides the settings: the option for threads, and those that name a network file."""
-    threads, networks = None, []
+def other_settings(options: dict[str, dict], settings: dict[str, str]) -> tuple[str | None, list[str], list[str]]:
+    """What can be tried besides the settings: the option for threads, and those for a network, with and without a file."""
+    threads, networks, without = None, [], []
     for name, option in options.items():
         if name in settings:
             continue
         if name.lower() == "threads" and number(option.get("max"), 1) > 1:
             threads = name
         elif option["type"] == "string" and re.search(r"(?i)eval.?file|net|nnue|weight", name):
-            if os.path.isfile(option.get("default", "")):
-                networks.append(name)
-    return threads, networks
+            (networks if os.path.isfile(option.get("default", "")) else without).append(name)
+    return threads, networks, without
 
 
 def check_settings(command: list[str], options: dict[str, dict], settings: dict[str, str]) -> list[tuple[str, str]]:
     """Whether it still plays with two threads, and with its network in a folder with a space in the name."""
-    threads, networks = other_settings(options, settings)
+    threads, networks, without = other_settings(options, settings)
     tries = [("2 threads", {threads: "2"})] if threads else []
     files = [Path(options[name]["default"]) for name in networks]
     moved = f"network{'s' * (len(files) > 1)} {', '.join(file.name for file in files)} in another folder"
@@ -501,6 +503,9 @@ def check_settings(command: list[str], options: dict[str, dict], settings: dict[
     finally:
         for folder in folders:
             shutil.rmtree(folder, ignore_errors=True)
+    if without:
+        text = f"No other network was tried for {', '.join(f'`{name}`' for name in without)}: the default is not a file"
+        notes.append((LOOK, f'{text} next to the engine. To try one, add `--option "{without[0]}=FILE"`.'))
     return notes
 
 
@@ -599,12 +604,19 @@ def check_games(games: list[dict]) -> list[tuple[str, str]]:
 # --- The lines it shows. Only after the games: other games run meanwhile, and their clocks would lose time.
 
 
-def read_line(line: str) -> tuple[list[str], int | None, bool, bool]:
-    """The moves it expects, in how many moves it sees mate, whether the score is only a bound, whether it is the best line."""
+SCORE = re.compile(r"score( (lower|upper)bound)? (cp|mate) [-+]?\d+( |$)")
+
+
+def words_in(line: str) -> list[str]:
+    """The words of a line about its thinking, without the free text at its end."""
     words = line.split()
     words = words[: words.index("string")] if "string" in words else words
-    if words[:1] != ["info"]:
-        return [], None, False, True
+    return words if words[:1] == ["info"] else []
+
+
+def read_line(line: str) -> tuple[list[str], int | None, bool, bool]:
+    """The moves it expects, in how many moves it sees mate, whether the score is only a bound, whether it is the best line."""
+    words = words_in(line)
     after = {word: words[words.index(word) + 1 :] for word in ("pv", "mate", "multipv") if word in words}
     moves = list(takewhile(re.compile("[a-h][1-8][a-h][1-8][a-zA-Z]?").fullmatch, after.get("pv", [])))
     mate = next((int(word) for word in after.get("mate", [])[:1] if re.fullmatch(r"-?\d+", word)), None)
@@ -653,6 +665,19 @@ def check_lines(games: list[dict]) -> list[tuple[str, str]]:
         if examples:
             notes.append((LOOK, f"{text} ({len(examples)} of {len(said)} moves). First: {examples[0]}."))
     return notes or [(GOOD, "The lines it expects are legal and start with its move.")]
+
+
+def check_scores(games: list[dict]) -> list[tuple[str, str]]:
+    """Whether another program can read its scores. Some moves have none: those from a book, for example."""
+    said = [[line for line in seen if "score" in words_in(line)] for game in games for _, seen in game["said"]]
+    wrong = [bad for lines in said if (bad := [line for line in lines if not SCORE.search(" ".join(words_in(line)))])]
+    if wrong:
+        text = f"Its score is not a whole number, like `cp 12` or `mate 3` ({len(wrong)} of {len(said)} moves)"
+        return [(LOOK, f"{text}. First: `{wrong[0][0]}`.")]
+    if said and not any(said):
+        text = "It never shows a score, like `score cp 12`."
+        return [(LOOK, f"{text} Programs for matches use it to end decided games early.")]
+    return []
 
 
 # --- What it says at the end
@@ -805,7 +830,7 @@ def main(given: list[str] | None = None) -> int:
     with ThreadPoolExecutor(args.jobs) as pool:
         games = list(pool.map(lambda t: play(command, settings, *t), todo))
     add("games", check_games(games))
-    add("lines", check_lines(games))
+    add("lines", check_lines(games) + check_scores(games))
 
     result = finish()
     found = [(kind, text) for _, kind, text in notes]
